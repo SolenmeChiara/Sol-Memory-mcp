@@ -10,6 +10,7 @@ Default database path: ./memory.db
 from __future__ import annotations
 
 import contextvars
+import hmac
 import ipaddress
 import json
 import math
@@ -183,27 +184,72 @@ MMR_MIN_CANDIDATES: int = int(os.environ.get("MMR_MIN_CANDIDATES", "5"))    # be
 # (platform.claude.com/docs/en/api/ip-addresses). "*" turns the check off.
 TUNNEL_ALLOW: str = os.environ.get("MEMORY_TUNNEL_ALLOW", "160.79.104.0/21,153.61.216.0/21")
 TUNNEL_PATHS = frozenset({"/", "/mcp"})
+# With a secret set, the tunnel serves only /mcp/<secret>. Everybody's claude.ai
+# shares the addresses above, so this is what tells our connector from a stranger's.
+TUNNEL_SECRET: str = os.environ.get("MEMORY_TUNNEL_SECRET", "").strip()
 
 
-def _tunnel_verdict(headers: Any, path: str, allow: str) -> str:
+def _via_tunnel(headers: Any) -> bool:
+    return any(headers.get(h) for h in ("Cf-Connecting-Ip", "Cf-Connecting-Ipv6", "Cf-Ray", "Cf-Visitor"))
+
+
+def _tunnel_verdict(headers: Any, path: str, allow: str, secret: str = "") -> str:
     """"" when the request may pass, else a short reason for refusing it.
 
     Cloudflare sets these headers itself and overwrites any a client sends;
     local and private-network callers never carry them."""
-    if not any(headers.get(h) for h in ("Cf-Connecting-Ip", "Cf-Connecting-Ipv6", "Cf-Ray", "Cf-Visitor")):
+    if not _via_tunnel(headers):
         return ""
-    if allow.strip() == "*":
-        return ""
-    raw = (headers.get("Cf-Connecting-Ip") or "").strip()
-    try:
-        ip = ipaddress.ip_address(raw)
-        nets = [ipaddress.ip_network(n.strip()) for n in allow.split(",") if n.strip()]
-    except ValueError:
-        return "unreadable address"
-    if not any(ip.version == n.version and ip in n for n in nets):
-        return f"address {ip} not allowed"
-    if path.split("?")[0] not in TUNNEL_PATHS:
+    if allow.strip() != "*":
+        raw = (headers.get("Cf-Connecting-Ip") or "").strip()
+        try:
+            ip = ipaddress.ip_address(raw)
+            nets = [ipaddress.ip_network(n.strip()) for n in allow.split(",") if n.strip()]
+        except ValueError:
+            return "unreadable address"
+        if not any(ip.version == n.version and ip in n for n in nets):
+            return f"address {ip} not allowed"
+    path = path.split("?")[0]
+    if secret:
+        if not hmac.compare_digest(path.encode(), f"/mcp/{secret}".encode()):
+            return "path not served through the tunnel"
+    elif allow.strip() != "*" and path not in TUNNEL_PATHS:
         return "path not served through the tunnel"
+    return ""
+
+
+# Extra host names this server may be called by, comma-separated. IP addresses,
+# names without a dot (localhost, the PC's name), *.ts.net and *.local always work.
+LOCAL_HOSTS: str = os.environ.get("MEMORY_LOCAL_HOSTS", "")
+
+
+def _browser_verdict(headers: Any, extra_hosts: str) -> str:
+    """"" when the request may pass, else a short reason for refusing it.
+
+    Keeps web pages open in a browser on this PC or network away from the port.
+    Browsers put Origin on every cross-site read and every POST; scripts, hooks
+    and phone shortcuts send none. The host check stops DNS rebinding, where a
+    page's own domain is pointed at 127.0.0.1 and no longer counts as cross-site."""
+    if _via_tunnel(headers):
+        return ""   # _tunnel_verdict decides those
+    host = (headers.get("Host") or "").strip().lower()
+    origin = (headers.get("Origin") or "").strip().lower()
+    if origin and origin not in (f"http://{host}", f"https://{host}"):
+        return "request from another web page"
+    if not host:
+        return ""
+    try:
+        name = (urllib.parse.urlsplit("//" + host).hostname or "").rstrip(".")
+    except ValueError:
+        return "unreadable host name"
+    if "." not in name and ":" not in name:
+        return ""
+    if name.endswith((".ts.net", ".local")) or name in [h.strip().lower() for h in extra_hosts.split(",")]:
+        return ""
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return f"unknown host name {name!r} (MEMORY_LOCAL_HOSTS adds one)"
     return ""
 
 
@@ -5901,15 +5947,21 @@ def _run_http(store: MemoryStore, host: str, port: int, open_browser: bool = Fal
     class McpHandler(BaseHTTPRequestHandler):
 
         def parse_request(self) -> bool:
-            """Refuse public requests before any handler, whatever the verb."""
+            """Refuse public and cross-site requests before any handler, whatever the verb."""
             if not super().parse_request():
                 return False
-            why = _tunnel_verdict(self.headers, self.path, TUNNEL_ALLOW)
+            if TUNNEL_SECRET:   # log_request prints this line
+                self.requestline = self.requestline.replace(TUNNEL_SECRET, "<secret>")
+            why = (_tunnel_verdict(self.headers, self.path, TUNNEL_ALLOW, TUNNEL_SECRET)
+                   or _browser_verdict(self.headers, LOCAL_HOSTS))
             if not why:
+                if TUNNEL_SECRET and _via_tunnel(self.headers):
+                    self.path = self.path.replace(f"/mcp/{TUNNEL_SECRET}", "/mcp", 1)
                 return True
             self.close_connection = True
-            sys.stderr.write(f"[memory-mcp] refused tunnel request: {why}\n")
-            self._send_json(403, {"error": "forbidden"})
+            sys.stderr.write(f"[memory-mcp] refused request: {why}\n")
+            # 404 on a wrong path: claude.ai probes /.well-known/ and must read "no sign-in here"
+            self._send_json(404 if why.startswith("path ") else 403, {"error": "forbidden"})
             return False
 
         def _request_author(self) -> str:
