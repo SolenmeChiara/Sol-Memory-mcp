@@ -7,7 +7,7 @@ A lightweight SQLite-backed MCP memory server with hybrid retrieval (keyword + v
 ## Features
 
 - Save, search, list and delete memory entries
-- BM25 keyword search fused with qwen3-embedding:4b vector cosine similarity
+- BM25 keyword search fused with qwen3-embedding:4b vector cosine similarity; queries containing Chinese, or punctuation the FTS index cannot parse (`GPT-5.1`, dates), are matched inside sentences by a text scan instead
 - Ebbinghaus decay formula weighted by emotional arousal
 - `same_event` / `supersedes` relations fold duplicate or outdated records out of breath, search and dream
 - Optional `next_due` date on working memories, surfaced and sorted in breath
@@ -63,7 +63,7 @@ python memory_mcp.py --http --port 3456 --db ./memory.db
 | `extmcp_recall_session` | Pull the full memory timeline of one session by `session_id` |
 | `extmcp_session_preview` | Peek at the last few messages of recent conversations |
 | `extmcp_send_to_backend` | Leave a message in the backend inbox; `urgent=true` requests express delivery (the agent's injector polls every 30s and types it straight into the agent's chat) |
-| `extmcp_get_memory` | Direct lookup by `id` / exact `key` / `key_prefix` — straight SQL, bypasses semantic search and does **not** activate. Now also returns `relations` (`main` / `same_event_members` / `supersedes` / `superseded_by`) |
+| `extmcp_get_memory` | Direct lookup by `id` / exact `key` / `key_prefix` — straight SQL, bypasses semantic search and does **not** activate. Now also returns `relations` (`main` / `same_event_members` / `supersedes` / `superseded_by`). `old_versions` counts replaced texts; `history=true` with an `id` returns them |
 | `extmcp_set_tier` | Explicit promote / demote: set a memory's `tier` (+ optional `until_days` for watch expiry) |
 
 ## Memory tiers
@@ -243,6 +243,8 @@ The three LLM paths — web `/import` extraction, `batch_import.py` CLI extracti
 | `OLLAMA_CHAT_KEEP_ALIVE` | `keep_alive` sent with chat calls (emotion pass, summaries, scent); `0` unloads the chat model right after each call, a duration like `5m` keeps it, empty = don't send. `/import` extraction and `rescore_importance` pay the cold load per chunk / per row too — bulk jobs may set `5m` | `0` |
 | `BACKUP_KEEP` | rolling daily backups (`backups/memory-YYYY-MM-DD.db`, written on the first maintenance tick of each day) to retain | `7` |
 | `BACKUP_KEEP_MONTHS` | also keep the first daily copy of each of the newest N months as anchors; no hand-made pre-migration copies needed | `6` |
+| `HISTORY_KEEP` | old versions kept per memory when a save replaces its content; `0` stores none | `20` |
+| `HISTORY_MAX_CHARS` | cap for all old versions together, oldest dropped first | `20000000` |
 | `OLLAMA_EMBED_KEEP_ALIVE` | `keep_alive` sent with `/api/embed`; `-1` keeps the embed model resident (Ollama may still evict it to load the chat model) | `-1` |
 
 Misconfiguration degrades rather than breaks: a cloud `IMPORT_PROVIDER` whose key is missing is treated as `ollama` (one stderr warning), and a cloud extraction call that fails retries **once** on the local model for that chunk. The `/import` page shows the currently effective `extraction provider / model ｜ consolidation backend / model` line, sourced from `GET /stats` (`import_provider`, `import_model`, `consolidate_backend`, `consolidate_model`).
@@ -272,6 +274,8 @@ Key columns of the `memories` table:
 
 `memory_relations` is the `same_event` / `supersedes` link table (`src_id`, `dst_id`, `rel`) — see [Relations & due dates](#relations--due-dates).
 
+`memory_history` holds the old `key` / `content` / `author` / `updated_at` of every content replacement made through the server (appends and metadata edits leave none); deleting a memory deletes its versions.
+
 Companion tables for the agent side: `phone_status` (latest-N snapshots), `phone_events` (rolling 500), `backend_inbox` (`status` × `priority`, urgent rows are express-delivered by the agent's injector). Screenshots live on disk under `peeks/`, not in the DB.
 
 The decay score formula lives in `_calc_decay_score()` in [memory_mcp.py](memory_mcp.py): a blend of importance, activation count, days since last activation, arousal, resolved/digested status and pinned state.
@@ -287,7 +291,7 @@ The decay score formula lives in `_calc_decay_score()` in [memory_mcp.py](memory
 ## 功能
 
 - 保存、搜索、列出、删除记忆条目
-- BM25 关键词搜索 + qwen3-embedding:4b 向量余弦相似度融合排序
+- BM25 关键词搜索 + qwen3-embedding:4b 向量余弦相似度融合排序；含中文、或含索引读不懂的符号（如 `GPT-5.1`、日期）的查询改为直接扫描正文，句子中间的词也能搜到
 - Ebbinghaus 衰减公式 + 情感唤醒度加权
 - `same_event` / `supersedes` 关系把重复或已过时的记录从 breath、search、dream 里折叠掉
 - 工作记忆可挂 `next_due` 到期日，breath 里按到期排序曝光
@@ -341,7 +345,7 @@ python memory_mcp.py --http --port 3456 --db ./memory.db
 | `extmcp_recall_session` | 按 `session_id` 拉出该会话的完整记忆时间轴 |
 | `extmcp_session_preview` | 速览最近几个对话的最后几条消息 |
 | `extmcp_send_to_backend` | 给后台收件箱留言；`urgent=true` 请求即时投递（agent 的注入器每 30 秒轮询，直接打进 agent 的对话流） |
-| `extmcp_get_memory` | 按 `id` / 精确 `key` / `key_prefix` 直查——走 SQL，绕开语义检索，且**不激活** activation。现在还会返回 `relations`（`main` / `same_event_members` / `supersedes` / `superseded_by`） |
+| `extmcp_get_memory` | 按 `id` / 精确 `key` / `key_prefix` 直查——走 SQL，绕开语义检索，且**不激活** activation。现在还会返回 `relations`（`main` / `same_event_members` / `supersedes` / `superseded_by`）。`old_versions` 是被替换掉的旧正文份数，传 `id` 加 `history=true` 读全文 |
 | `extmcp_set_tier` | 显式升 / 降层（promote / demote）：设置记忆的 `tier`（+ 可选 `until_days` 给 watch 设到期） |
 
 ## 记忆分层（tier）
@@ -521,6 +525,8 @@ Hook 脚本 `.claude/hooks/session_breath.py` 已随仓库提供。它会：
 | `OLLAMA_CHAT_KEEP_ALIVE` | 聊天调用（情绪分析、摘要、scent）随发的 `keep_alive`；`0` 调用完立刻卸载聊天模型，`5m` 之类则保留，空 = 不发送；`/import` 抽取与 `rescore_importance` 每块／每行也各付一次冷装，批量任务可设 `5m` | `0` |
 | `BACKUP_KEEP` | 自动日备份（`backups/memory-YYYY-MM-DD.db`，每天首次维护 tick 时写）保留最近几份 | `7` |
 | `BACKUP_KEEP_MONTHS` | 另保留最近 N 个月里每月第一份日备份作锚点；迁移前不必再手工复制库 | `6` |
+| `HISTORY_KEEP` | 保存时替换正文，每条记忆保留最近几份旧正文；`0` 不保留 | `20` |
+| `HISTORY_MAX_CHARS` | 所有旧正文合计的字数上限，超出先删最旧的 | `20000000` |
 | `OLLAMA_EMBED_KEEP_ALIVE` | `/api/embed` 随发的 `keep_alive`；`-1` 让嵌入模型常驻（装聊天模型时 Ollama 仍可能把它挤出去） | `-1` |
 
 配错了只降级不瘫痪：云端 provider 缺对应 key 时按 `ollama` 处理（stderr 提示一行），云端提取调用失败则该 chunk 用本地模型兜底重试**一次**。`/import` 页面常驻显示当前生效的 `提取 provider / 模型 ｜ 合并 backend / 模型`，数据来自 `GET /stats`（`import_provider`、`import_model`、`consolidate_backend`、`consolidate_model`）。
@@ -549,6 +555,8 @@ Hook 脚本 `.claude/hooks/session_breath.py` 已随仓库提供。它会：
 `memories_fts` 是 FTS5 虚表，自动维护 `key + content` 的关键词索引。
 
 `memory_relations` 是 `same_event` / `supersedes` 的关系表（`src_id`, `dst_id`, `rel`）——见上方「记忆关系与到期日」。
+
+`memory_history` 存每次经服务器替换正文之前的 `key` / `content` / `author` / `updated_at`（追加和只改元数据不存）；删除记忆时一并删除。
 
 agent 侧的伴生表：`phone_status`（近 N 条快照）、`phone_events`（滚动 500 行）、`backend_inbox`（`status` × `priority`，urgent 行由 agent 的注入器即时投递）。截图存磁盘 `peeks/` 目录，不进库。
 

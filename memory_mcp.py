@@ -17,7 +17,9 @@ import math
 import os
 import queue
 import random
+import re
 import sqlite3
+import string
 import struct
 import sys
 import threading
@@ -177,6 +179,20 @@ MMR_LAMBDA: float = float(os.environ.get("MMR_LAMBDA", "0.7"))              # MM
 MMR_POOL_MULT: int = int(os.environ.get("MMR_POOL_MULT", "4"))              # pool = max(limit * MMR_POOL_MULT, 20)
 MMR_MIN_CANDIDATES: int = int(os.environ.get("MMR_MIN_CANDIDATES", "5"))    # below this MMR is skipped
 
+# ---- Keyword matching for queries that contain Chinese/Japanese/Korean ----
+# FTS5's unicode61 tokenizer makes one token out of an unbroken CJK run, so MATCH
+# finds a word only where it stands alone. Such queries are scored by
+# MemoryStore._keyword_scan instead (plain text scan + BM25); all other queries
+# keep the FTS path.
+KW_KEY_BOOST: int = int(os.environ.get("KW_KEY_BOOST", "2"))     # a hit in the key counts this many times
+KW_COMMON_SHARE: float = float(os.environ.get("KW_COMMON_SHARE", "0.1"))  # a word in more rows than this (and in over 500) adds nothing next to a rarer one
+KW_MAX_TERMS: int = int(os.environ.get("KW_MAX_TERMS", "32"))    # bounds the scan time of very long queries
+_CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
+_CJK_RE = re.compile(f"[{_CJK}]")
+_KW_RUN_RE = re.compile(f"[{_CJK}]+|[^\\s{_CJK}]+")
+_KW_SPLIT_RE = re.compile(r"[\s,，、。；：？！「」『』（）《》【】]+")
+_KW_PUNCT = string.punctuation + "\u3000「」『』《》〈〉【】〔〕（）、。，；：？！…—·～“”‘’"
+
 # ---- Public (tunnel) access ----
 # The server has no login. Requests that arrive through a Cloudflare tunnel are
 # public, so only these networks may use them, and only for the MCP endpoints.
@@ -260,6 +276,10 @@ DIGESTED_PRUNE_INTERVAL_HOURS: float = float(os.environ.get("DIGESTED_PRUNE_INTE
 # ---- Backup & WAL maintenance ----
 BACKUP_KEEP: int = int(os.environ.get("BACKUP_KEEP", "7"))                                    # rolling daily backups to retain
 BACKUP_KEEP_MONTHS: int = int(os.environ.get("BACKUP_KEEP_MONTHS", "6"))                      # plus the first daily copy of each of the newest N months
+
+# ---- Old versions of replaced text (memory_history) ----
+HISTORY_KEEP: int = int(os.environ.get("HISTORY_KEEP", "20"))                 # versions kept per memory; 0 = keep none, store nothing
+HISTORY_MAX_CHARS: int = int(os.environ.get("HISTORY_MAX_CHARS", "20000000"))  # cap for all versions together, oldest dropped first
 WAL_CHECKPOINT_INTERVAL_HOURS: float = float(os.environ.get("WAL_CHECKPOINT_INTERVAL_HOURS", "1"))  # explicit checkpoint cadence
 
 SUMMARIZE_DRY_RUN: bool = False
@@ -2153,6 +2173,47 @@ class _TxLock:
         return False
 
 
+def _keyword_terms(query: str, any_script: bool = False) -> list[str]:
+    """Lower-cased words of a query, split at spaces, punctuation and every
+    Chinese/Latin border. [] when the query holds no CJK character at all (unless
+    any_script): the caller then uses the FTS index. Single Latin letters and
+    digits are dropped; _mixed_words keeps them where they touch Chinese."""
+    if not any_script and not _CJK_RE.search(query):
+        return []
+    out: dict[str, None] = {}
+    for chunk in _KW_SPLIT_RE.split(query.lower()):
+        for run in _KW_RUN_RE.findall(chunk):
+            term = run.strip(_KW_PUNCT)
+            if term and (len(term) > 1 or _CJK_RE.match(term)):
+                out[term] = None
+    return list(out)[:KW_MAX_TERMS]
+
+
+def _mixed_words(query: str) -> list[str]:
+    """Short unbroken words that cross a Chinese/Latin border ("b站", "3月",
+    "12月23日"). _keyword_terms cuts these up, and the pieces alone are common."""
+    out: dict[str, None] = {}
+    for chunk in _KW_SPLIT_RE.split(query.lower()):
+        word = chunk.strip(_KW_PUNCT)
+        if len(word) <= 16 and len(_KW_RUN_RE.findall(word)) > 1:
+            out[word] = None
+    return list(out)[:4]
+
+
+def _term_counts(term: str, texts: list[str]) -> np.ndarray:
+    """Occurrences of `term` in each text. A Latin word or number must stand
+    alone ("f5" is not in "f52"), but may touch Chinese ("吃vyvanse了")."""
+    cjk_first, cjk_last = _CJK_RE.match(term), _CJK_RE.match(term[-1])
+    if cjk_first and cjk_last:
+        return np.fromiter((t.count(term) for t in texts), np.float32, len(texts))
+    left = "(?<![a-z0-9])" if term[0].isalnum() and not cjk_first else ""
+    right = "(?![a-z0-9])" if term[-1].isalnum() and not cjk_last else ""
+    find = re.compile(left + re.escape(term) + right).findall
+    return np.fromiter(
+        (len(find(t)) if term in t else 0 for t in texts), np.float32, len(texts)
+    )
+
+
 class MemoryStore:
     def __init__(
         self, db_path: Path, vector_weight: float = 0.7, keyword_weight: float = 0.3
@@ -2394,6 +2455,28 @@ class MemoryStore:
                     sys.stderr.write(
                         f"[memstore] relations: dropped {_dangling} dangling edge(s)\n"
                     )
+            # Text that extmcp_save_memory replaced, one row per old version
+            # (see _keep_old_version). Nothing else reads this table.
+            self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS memory_history (
+                    version_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    memory_id TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    author TEXT,
+                    updated_at TEXT,
+                    replaced_at TEXT NOT NULL
+                )
+            """)
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_history_memory "
+                "ON memory_history(memory_id, version_id)"
+            )
+            # Versions of rows deleted by code that does not know this table.
+            self.conn.execute(
+                "DELETE FROM memory_history "
+                "WHERE memory_id NOT IN (SELECT id FROM memories)"
+            )
             self.conn.commit()
 
     # ------------------------------------------------------------------
@@ -2537,6 +2620,9 @@ class MemoryStore:
                 f"OR dst_id IN ({_victims})",
                 (cutoff, cutoff),
             )
+            self.conn.execute(
+                f"DELETE FROM memory_history WHERE memory_id IN ({_victims})", (cutoff,)
+            )
             cur = self.conn.execute(
                 "DELETE FROM memories "
                 "WHERE digested = 1 "
@@ -2618,6 +2704,8 @@ class MemoryStore:
             existing = self.conn.execute(
                 "SELECT created_at FROM memories WHERE id = ?", (memory_id,)
             ).fetchone()
+            if existing:
+                self._keep_old_version(memory_id, content)
             self.conn.execute(
                 """
             INSERT INTO memories(id,key,content,memory_kind,category,importance,session_id,
@@ -2652,6 +2740,51 @@ class MemoryStore:
         self._mark_emb_dirty()
         return self._row_to_record(row)
 
+    def _keep_old_version(self, memory_id: str, new_content: str) -> None:
+        """Copy a row's key/content/author/updated_at into memory_history when
+        `new_content` differs from its text, then trim. Caller holds the lock and
+        commits, so the copy and the replacement succeed or fail together."""
+        if HISTORY_KEEP <= 0:
+            return
+        cur = self.conn.execute(
+            "INSERT INTO memory_history"
+            "(memory_id, key, content, author, updated_at, replaced_at) "
+            "SELECT id, key, content, author, updated_at, ? FROM memories "
+            "WHERE id = ? AND content IS NOT ?",
+            (datetime.now(timezone.utc).isoformat(), memory_id, new_content),
+        )
+        if cur.rowcount <= 0:
+            return
+        self.conn.execute(
+            "DELETE FROM memory_history WHERE memory_id = ? AND version_id NOT IN "
+            "(SELECT version_id FROM memory_history WHERE memory_id = ? "
+            "ORDER BY version_id DESC LIMIT ?)",
+            (memory_id, memory_id, HISTORY_KEEP),
+        )
+        self.conn.execute(
+            "DELETE FROM memory_history WHERE version_id IN (SELECT version_id FROM "
+            "(SELECT version_id, SUM(length(key) + length(content)) "
+            "OVER (ORDER BY version_id DESC) AS total FROM memory_history) "
+            "WHERE total > ?)",
+            (HISTORY_MAX_CHARS,),
+        )
+
+    def history_of(self, memory_id: str) -> list[dict[str, Any]]:
+        """Kept old versions of one memory, newest first."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT version_id, key, content, author, updated_at, replaced_at "
+                "FROM memory_history WHERE memory_id = ? ORDER BY version_id DESC",
+                (memory_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def history_count(self, memory_id: str) -> int:
+        with self._lock:
+            return int(self.conn.execute(
+                "SELECT COUNT(*) FROM memory_history WHERE memory_id = ?", (memory_id,)
+            ).fetchone()[0])
+
     def update_memory_fields(self, memory_id: str, fields: Dict[str, Any]) -> None:
         """Narrow UPDATE of just the columns in *fields* (+ updated_at).
 
@@ -2673,6 +2806,8 @@ class MemoryStore:
             "updated_at=? WHERE id=?"
         )
         with self._lock:
+            if "content" in fields:
+                self._keep_old_version(memory_id, fields["content"])
             self.conn.execute(sql, (*[fields[c] for c in cols], now, memory_id))
             self.conn.commit()
 
@@ -2709,6 +2844,9 @@ class MemoryStore:
             if cur.rowcount > 0:
                 # children become standalone again (no promotion) — plan §Q2
                 self.drop_relations(memory_id, commit=False)
+                self.conn.execute(
+                    "DELETE FROM memory_history WHERE memory_id = ?", (memory_id,)
+                )
             self.conn.commit()
         if cur.rowcount > 0:
             self._mark_emb_dirty()
@@ -2984,6 +3122,94 @@ class MemoryStore:
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
 
+    def _keyword_scan(
+        self, terms: list[str], memory_kind: str, authors: list[str] | None,
+        with_vectors: bool = True, mixed: list[str] | None = None,
+    ) -> dict[str, float]:
+        """{memory_id: keyword score 0..1} for every row holding any of `terms`.
+
+        BM25 over the raw text: the rarer a word, the more it weighs, and words
+        found in more than KW_COMMON_SHARE of the rows are ignored next to a rarer
+        one. A CJK run of three or more characters also matches in part: its
+        two-character pieces share the weight of the whole run. Scores are divided
+        by the best row or by the weight of the whole query, whichever is larger,
+        so a row that matches only a small part of the query stays low.
+
+        `mixed` (see _mixed_words) are extra whole words; one that no row holds
+        is ignored, so it never lowers the other scores.
+
+        with_vectors=False (nothing else to rank by): common words count too and
+        the best row always scores 1, so the search still answers.
+        """
+        sql = "SELECT id, key, content FROM memories WHERE memory_kind = ? AND digested = 0"
+        params: list[Any] = [memory_kind]
+        if authors:
+            sql += " AND author IN ({})".format(",".join("?" * len(authors)))
+            params.extend(authors)
+        with self._lock:
+            rows = self.conn.execute(sql, params).fetchall()
+        n = len(rows)
+        if not n:
+            return {}
+        texts = [((r[1] + "\n") * KW_KEY_BOOST + r[2]).lower() for r in rows]
+        lengths = np.fromiter((len(t) for t in texts), np.float32, n)
+        k1, b = 1.2, 0.75
+        norm = k1 * (1.0 - b + b * lengths / float(lengths.mean()))
+        common_df = max(n * KW_COMMON_SHARE, 500.0)
+        budget = KW_MAX_TERMS
+
+        def _weigh(term: str) -> tuple[float, bool, np.ndarray | None]:
+            """(idf, is a common word, BM25 part per row or None if in no row)"""
+            nonlocal budget
+            budget -= 1
+            tf = _term_counts(term, texts)
+            df = int(np.count_nonzero(tf))
+            idf = math.log(1.0 + (n - df + 0.5) / (df + 0.5))
+            return idf, df > common_df, (tf * (k1 + 1.0) / (tf + norm) if df else None)
+
+        weighed = [(t, *_weigh(t)) for t in terms[:budget]]
+        for word in mixed or []:
+            idf, common, part = _weigh(word)
+            if part is not None:   # half weight: its pieces are counted above as well
+                weighed.append((word, 0.5 * idf, common, part))
+        ideal = sum(idf for _, idf, _, _ in weighed)
+        # Common words count only when the query has nothing rarer to go by.
+        skip_common = with_vectors and not all(common for _, _, common, _ in weighed)
+        scores = np.zeros(n, np.float32)
+        for term, idf, common, part in weighed:
+            if common and skip_common:
+                continue
+            best = part if part is not None else np.zeros(n, np.float32)
+            if len(term) > 2 and not common and all(map(_CJK_RE.match, term)):
+                pieces = [
+                    _weigh(p)
+                    for p in dict.fromkeys(term[i:i + 2] for i in range(len(term) - 1))
+                    if budget > 0
+                ]
+                total = sum(w for w, _, _ in pieces)
+                partial = np.zeros(n, np.float32)
+                for w, piece_common, piece in pieces:
+                    if piece is not None and not (piece_common and skip_common):
+                        partial += w / total * piece
+                best = np.maximum(best, partial)
+            scores += idf * best
+        top = max(float(scores.max()), ideal if with_vectors else 0.0)
+        return {rows[i][0]: float(scores[i]) / top for i in np.flatnonzero(scores)}
+
+    def _cosines(self, query_embedding: list[float], ids: list[str]) -> dict[str, float]:
+        """Cosine similarity of the query to the given rows (rows without a
+        vector are left out)."""
+        with self._emb_lock:
+            matrix, all_ids = self._emb_matrix, self._emb_ids
+        q = np.asarray(query_embedding, dtype=np.float32)
+        qn = float(np.linalg.norm(q))
+        if matrix is None or qn < 1e-9:
+            return {}
+        wanted = set(ids)
+        pos = [i for i, mid in enumerate(all_ids) if mid in wanted]
+        sims = matrix[pos] @ (q / qn)
+        return {all_ids[i]: float(s) for i, s in zip(pos, sims)}
+
     def search(
         self,
         query: str,
@@ -2998,7 +3224,9 @@ class MemoryStore:
         author is in the list; None = no filter (the default everywhere).
 
         Pipeline:
-          1. FTS5 BM25 keyword hits (+ LIKE fallback)
+          1. FTS5 BM25 keyword hits (+ LIKE fallback); queries containing
+             Chinese/Japanese/Korean, or that FTS5 cannot parse ("GPT-5.1",
+             "2026-12-23"), use _keyword_scan after step 2 instead
           2. numpy matmul top-k vector hits via _vector_search
           3. Merge, compute relevance_score = vec_w * vec + kw_w * kw
           4. Apply relative threshold: keep rel >= max(ABS_FLOOR, top_rel * α)
@@ -3017,52 +3245,55 @@ class MemoryStore:
 
         # ---- 1. Keyword (BM25) ----
         t0 = _time_mod.monotonic()
-        try:
-            with self._lock:
-                keyword_rows = self.conn.execute(
-                    """
-                    SELECT m.*, bm25(memories_fts) AS keyword_score
-                    FROM memories_fts
-                    JOIN memories m ON m.rowid = memories_fts.rowid
-                    WHERE memories_fts MATCH ? AND m.memory_kind = ? AND m.digested = 0
-                    """ + _auth_sql.replace("author", "m.author") + """
-                    ORDER BY keyword_score LIMIT ?
-                    """,
-                    (" OR ".join(dict.fromkeys(tokens)) or query, memory_kind,
-                     *_auth_params, fallback_limit),
-                ).fetchall()
-        except sqlite3.Error:
-            keyword_rows = []
-
-        if not keyword_rows:
-            like_clauses: list[str] = []
-            params: list[Any] = [memory_kind]
-            for token in (tokens or [query])[:8]:
-                like_clauses.append("key LIKE ? OR content LIKE ?")
-                params.extend([f"%{token}%", f"%{token}%"])
-            where = " OR ".join(f"({c})" for c in like_clauses)
-            params.extend(_auth_params)
-            params.append(fallback_limit)
-            with self._lock:
-                keyword_rows = self.conn.execute(
-                    f"SELECT *, 0.5 AS keyword_score FROM memories WHERE memory_kind = ? AND digested = 0 AND ({where}){_auth_sql} ORDER BY updated_at DESC LIMIT ?",
-                    tuple(params),
-                ).fetchall()
-
         keyword_hits: list[MemoryRecord] = []
-        if keyword_rows:
-            # sqlite's bm25() is negative and *more negative = more relevant*
-            # (that is why the SQL above orders ascending). Taking |bm25| turns
-            # it back into a "bigger = better" magnitude, and dividing by the
-            # strongest hit puts it on the same 0..1 scale as vector_score so
-            # the weighted sum below compares like with like. The LIKE fallback
-            # feeds a constant, which flattens to 1.0 for every fallback row —
-            # they then rank purely by whatever vector score they carry.
-            max_s = max(abs(float(r["keyword_score"])) for r in keyword_rows) or 1.0
-            for r in keyword_rows:
-                rec = self._row_to_record(r)
-                rec.keyword_score = min(abs(float(r["keyword_score"])) / max_s, 1.0)
-                keyword_hits.append(rec)
+        terms = _keyword_terms(query)   # empty = no CJK: FTS; otherwise see step 2b
+        if not terms:
+            try:
+                with self._lock:
+                    keyword_rows = self.conn.execute(
+                        """
+                        SELECT m.*, bm25(memories_fts) AS keyword_score
+                        FROM memories_fts
+                        JOIN memories m ON m.rowid = memories_fts.rowid
+                        WHERE memories_fts MATCH ? AND m.memory_kind = ? AND m.digested = 0
+                        """ + _auth_sql.replace("author", "m.author") + """
+                        ORDER BY keyword_score LIMIT ?
+                        """,
+                        (" OR ".join(dict.fromkeys(tokens)) or query, memory_kind,
+                         *_auth_params, fallback_limit),
+                    ).fetchall()
+            except sqlite3.Error:
+                keyword_rows = []
+                terms = _keyword_terms(query, any_script=True)
+
+            if not keyword_rows and not terms:
+                like_clauses: list[str] = []
+                params: list[Any] = [memory_kind]
+                for token in (tokens or [query])[:8]:
+                    like_clauses.append("key LIKE ? OR content LIKE ?")
+                    params.extend([f"%{token}%", f"%{token}%"])
+                where = " OR ".join(f"({c})" for c in like_clauses)
+                params.extend(_auth_params)
+                params.append(fallback_limit)
+                with self._lock:
+                    keyword_rows = self.conn.execute(
+                        f"SELECT *, 0.5 AS keyword_score FROM memories WHERE memory_kind = ? AND digested = 0 AND ({where}){_auth_sql} ORDER BY updated_at DESC LIMIT ?",
+                        tuple(params),
+                    ).fetchall()
+
+            if keyword_rows:
+                # sqlite's bm25() is negative and *more negative = more relevant*
+                # (that is why the SQL above orders ascending). Taking |bm25| turns
+                # it back into a "bigger = better" magnitude, and dividing by the
+                # strongest hit puts it on the same 0..1 scale as vector_score so
+                # the weighted sum below compares like with like. The LIKE fallback
+                # feeds a constant, which flattens to 1.0 for every fallback row —
+                # they then rank purely by whatever vector score they carry.
+                max_s = max(abs(float(r["keyword_score"])) for r in keyword_rows) or 1.0
+                for r in keyword_rows:
+                    rec = self._row_to_record(r)
+                    rec.keyword_score = min(abs(float(r["keyword_score"])) / max_s, 1.0)
+                    keyword_hits.append(rec)
         timing["kw_ms"] = (_time_mod.monotonic() - t0) * 1000
 
         # ---- 2. Vector (numpy matmul via _vector_search) ----
@@ -3091,6 +3322,29 @@ class MemoryStore:
                         vector_hits.append(rec)
                 vector_hits.sort(key=lambda x: x.vector_score, reverse=True)
         timing["vec_ms"] = (_time_mod.monotonic() - t0) * 1000
+
+        # ---- 2b. Keyword scan for queries with Chinese or FTS syntax errors ----
+        if terms:
+            t0 = _time_mod.monotonic()
+            kw_scores = self._keyword_scan(terms, memory_kind, authors,
+                                           with_vectors=bool(vector_hits),
+                                           mixed=_mixed_words(query))
+            for rec in vector_hits:
+                rec.keyword_score = kw_scores.get(rec.id, 0.0)
+            best = sorted(kw_scores, key=lambda m: kw_scores[m], reverse=True)[:fallback_limit]
+            # Real similarity for keyword hits outside the vector shortlist;
+            # without it they could never rank.
+            cos = self._cosines(query_embedding, best) if query_embedding else {}
+            with self._lock:
+                rows = self.conn.execute(
+                    f"SELECT * FROM memories WHERE id IN ({','.join('?' * len(best))})", best
+                ).fetchall()
+            for r in rows:
+                rec = self._row_to_record(r)
+                rec.keyword_score = kw_scores[rec.id]
+                rec.vector_score = max(cos.get(rec.id, 0.0), 0.0)
+                keyword_hits.append(rec)
+            timing["kw_ms"] = (_time_mod.monotonic() - t0) * 1000
 
         # ---- 3. Merge + relevance ----
         t0 = _time_mod.monotonic()
@@ -4282,7 +4536,8 @@ TOOLS = [
             "Read-only — it does NOT touch/activate the memory (this is the maintenance "
             "read path for the layered-memory / ghost-memory workflows). "
             "Provide at least one of id, key, key_prefix (priority id > key > key_prefix); "
-            "returns up to 10 records."
+            "returns up to 10 records. `old_versions` counts the texts that were replaced "
+            "by a later save; pass history=true with an id to read them."
         ),
         "inputSchema": {
             "type": "object",
@@ -4290,6 +4545,15 @@ TOOLS = [
                 "id": {"type": "string", "description": "Exact memory ID"},
                 "key": {"type": "string", "description": "Exact key match"},
                 "key_prefix": {"type": "string", "description": "Key prefix match (LIKE 'prefix%')"},
+                "history": {
+                    "type": "boolean",
+                    "description": (
+                        "With id: also return the old versions of this memory, newest first "
+                        "(key, content, author, updated_at, replaced_at). Appends and "
+                        "metadata edits leave no version. To restore one, save its content "
+                        "to the same id. Default false."
+                    ),
+                },
             },
         },
     },
@@ -4957,6 +5221,13 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                 rec = store.get_memory(memory_id) or existing_rec
             if append_mode and not content:
                 notes.append("append=true with empty content: nothing appended")
+            elif content and not append_mode and content != existing_rec.content:
+                kept = store.history_count(memory_id)
+                notes.append(
+                    f"content replaced ({len(existing_rec.content)} → {len(content)} chars)"
+                    + (f", {kept} old version(s) kept: extmcp_get_memory(id, history=true)"
+                       if kept else "")
+                )
             elif append_mode and explicit_author:
                 notes.append(
                     f"append signed 〔{explicit_author}〕; author column kept "
@@ -5253,6 +5524,9 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
         key_prefix = str(args.get("key_prefix", "") or "").strip()
         if not (mem_id or key or key_prefix):
             raise ValueError("provide at least one of: id, key, key_prefix")
+        want_history = _as_bool(args.get("history"))
+        if want_history and not mem_id:
+            raise ValueError("history=true needs an id")
         # Priority id > key > key_prefix. Direct SQL, no touch/activation.
         if mem_id:
             where, params = "id = ?", (mem_id,)
@@ -5279,6 +5553,8 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                 "author": r.author or None,
                 "decay_score": _calc_decay_score(r),
                 "relations": store.relations_of(r.id),
+                "old_versions": store.history_count(r.id),
+                **({"history": store.history_of(r.id)} if want_history else {}),
             }
             for r in recs
         ]
