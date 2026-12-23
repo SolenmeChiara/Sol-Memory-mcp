@@ -669,12 +669,14 @@ def _call_import_llm(prompt: str) -> str:
 
 
 _EMOTION_PROMPT = (
-    "分析以下文本，输出情感坐标。\n"
-    "valence（情感效价）：0.0~1.0，0=极度消极 0.5=中性 1.0=极度积极\n"
-    "arousal（唤醒度）：0.0~1.0，0=非常平静 0.5=普通 1.0=非常激动\n"
-    "只输出纯 JSON，不加任何说明：\n"
+    "Analyze the text below and output its emotional coordinates.\n"
+    "valence (emotional tone): 0.0~1.0, 0 = extremely negative, 0.5 = neutral, "
+    "1.0 = extremely positive\n"
+    "arousal (activation level): 0.0~1.0, 0 = very calm, 0.5 = ordinary, "
+    "1.0 = very agitated or excited\n"
+    "Output pure JSON only, with no explanation:\n"
     '{"valence": 0.7, "arousal": 0.4}\n\n'
-    "文本：\n"
+    "Text:\n"
 )
 
 
@@ -1055,8 +1057,8 @@ def _toronto_today():
 
 def _next_due_suffix(next_due: str) -> str:
     """Breath row suffix for a next_due value (Toronto-local 'YYYY-MM-DD' or
-    'YYYY-MM-DDTHH:MM'). Not yet due or due today → ' 〔到期 MM-DD[ HH:MM]〕';
-    due on an earlier Toronto date → ' 〔已过期 N 天〕'. '' / unparsable → ''."""
+    'YYYY-MM-DDTHH:MM'). Not yet due or due today → ' [due MM-DD[ HH:MM]]';
+    due on an earlier Toronto date → ' [overdue Nd]'. '' / unparsable → ''."""
     nd = (next_due or "").strip()
     if len(nd) < 10:
         return ""
@@ -1066,13 +1068,13 @@ def _next_due_suffix(next_due: str) -> str:
         return ""
     overdue_days = (_toronto_today() - due).days
     if overdue_days > NEXT_DUE_OVERDUE_GRACE_DAYS:
-        return f" 〔已过期 {overdue_days} 天，疑似已完成未销账，请核对〕"
+        return f" [overdue {overdue_days}d, probably done but not closed; please check]"
     if overdue_days >= 1:
-        return f" 〔已过期 {overdue_days} 天〕"
+        return f" [overdue {overdue_days}d]"
     label = nd[5:10]
     if len(nd) >= 16 and nd[10] == "T":
         label += " " + nd[11:16]
-    return f" 〔到期 {label}〕"
+    return f" [due {label}]"
 
 
 def _compose_breath_output(
@@ -1244,8 +1246,8 @@ def _compose_breath_output(
             # only ever sees the head of a month digest needs to know the rest
             # exists and how to reach it.
             flat = (
-                f"{flat[:body_cap]}…〔截断，全文 {len(flat)} 字，"
-                f"extmcp_get_memory 取全文〕"
+                f"{flat[:body_cap]}… [truncated, {len(flat)} chars in full; "
+                f"full text via extmcp_get_memory]"
             )
         # Author tag sits AFTER the [id:...] bracket on purpose: nudge_inject.py
         # parses ids with ^\[id:([^\]]+)\], so folding it inside would corrupt
@@ -1305,7 +1307,7 @@ def _compose_breath_output(
 
     segments = [
         ("=== PINNED ===", pinned_recs, lambda r: "999.00", None, pinned_row_cap),
-        ("\n=== CHRONICLE (编年) ===", chron_recs, _decay_w, None, chron_row_cap),
+        ("\n=== CHRONICLE (day/week/month/year) ===", chron_recs, _decay_w, None, chron_row_cap),
         ("\n=== CORE ===", core_recs, _decay_w, None, core_row_cap),
         (working_header, working_recs, _decay_w, _working_suffix, working_row_cap),
         ("\n=== WATCH ===", watch_recs, _decay_w, _watch_suffix, watch_row_cap),
@@ -1777,7 +1779,7 @@ def _compose_associate_output(
         stamp = (rec.created_at or "")[:7] or "?"
         who = f"{rec.author}|" if rec.author else ""
         lines.append(
-            f"[联想|{who}id:{rec.id}|{stamp}] "
+            f"[assoc|{who}id:{rec.id}|{stamp}] "
             f"{_associate_flatten(rec.key, 60)}: {_associate_flatten(rec.content)}"
         )
     return "\n".join(lines)
@@ -1802,25 +1804,29 @@ _SCENT_TMPL_MIDDLE = (
 )
 
 _SCENT_XX_PROMPT = (
-    "你是一只嗅觉极其灵敏的鼻子。下面是一组刚被翻出来的回忆碎片。\n"
-    "请为这一整组回忆闻出一种「气味」，只用一个极短的中文短语来概括它。\n"
-    "严格要求：\n"
-    "- 形态只能是「副词+名词」或「单个裸名词」\n"
-    "- 总长度不超过 7 个汉字\n"
-    "- 绝对不要带任何标点、空格、引号或解释\n"
-    "好例子：微凉的铁锈、晒过的棉布、雾\n"
-    "现在只输出这个短语本身，不要多说一个字：\n\n"
-    "回忆碎片：\n"
+    "You are a nose with an extremely keen sense of smell. Below is a handful of memory "
+    "fragments that have just been dug up.\n"
+    "Find the one smell that this whole set of memories gives off, and name it with a "
+    "single, very short phrase in Simplified Chinese.\n"
+    "Strict requirements:\n"
+    "- The form is either \"modifier + noun\" or a single bare noun\n"
+    "- At most 7 Chinese characters in total\n"
+    "- Absolutely no punctuation, spaces, quotation marks or explanation\n"
+    "Good examples: 微凉的铁锈 / 晒过的棉布 / 雾\n"
+    "Now output only the Chinese phrase itself, not one word more:\n\n"
+    "Memory fragments:\n"
 )
 
 _SCENT_SUMMARY_PROMPT = (
-    "下面是最近陆续闻到的一串气味描述。\n"
-    "请把它们共同的气味凝练成一个短语，概括这段时间记忆里弥散的味道。\n"
-    "严格要求：\n"
-    "- 总长度不超过 12 个汉字\n"
-    "- 绝对不要带任何标点、空格、引号或解释\n"
-    "现在只输出这个短语本身，不要多说一个字：\n\n"
-    "气味列表：\n"
+    "Below is a list of smell descriptions noticed one after another recently.\n"
+    "Distil them into one phrase in Simplified Chinese that names the smell they share, the "
+    "one hanging over the memories of this period. Build it from the concrete smells in the "
+    "list, not from abstract words about time or memory.\n"
+    "Strict requirements:\n"
+    "- At most 12 Chinese characters in total\n"
+    "- Absolutely no punctuation, spaces, quotation marks or explanation\n"
+    "Now output only the Chinese phrase itself, not one word more:\n\n"
+    "Smells:\n"
 )
 
 
@@ -3127,27 +3133,36 @@ def _error(request_id: Any, code: int, message: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 _IMPORT_EXTRACT_TMPL = (
-    "从以下对话片段中提取 1-3 条值得记忆的条目。\n"
+    "Extract 1-3 entries worth remembering from the conversation excerpt below.\n"
     "\n"
-    "**重要：鼓励连续叙事，反对碎片化**\n"
-    "- 把围绕同一主题/事件的细节**合并到一条 content 里**，保留时间顺序、因果关系、情感变化。\n"
-    "- 宁可少而完整，也不要拆成孤立的事实碎片。\n"
-    "- 反面示例（禁止）：拆成「出了门」「坐上车」「到了图书馆」三条。\n"
-    "- 正面示例（推荐）：合并成「今天出门坐车去图书馆，路上讨论了 X」一条完整叙事。\n"
-    "- content 可以较长（数百字无妨），优先完整性而非简洁。\n"
-    "- 只有真正**互不相关**的主题才应拆成多条（例如同一段对话里既聊了约会又聊了工作）。\n"
+    "**Important: prefer continuous narrative, avoid fragmentation**\n"
+    "- **Merge** the details around one topic or event **into a single content**, keeping the "
+    "order of events, cause and effect, and emotional shifts.\n"
+    "- Better few and complete than split into isolated facts.\n"
+    "- Bad example (forbidden): three entries, \"went out\", \"got in the car\", "
+    "\"arrived at the library\".\n"
+    "- Good example (recommended): one full narrative, \"Went out today and took a car to the "
+    "library, discussing X on the way\".\n"
+    "- content may be long (several hundred characters is fine); completeness comes before "
+    "brevity.\n"
+    "- Split into several entries only when the topics are truly **unrelated** (for example, "
+    "the same conversation covers both a date and work).\n"
     "\n"
-    "每条记忆包含：\n"
-    "- key：简短标题（≤20 字）\n"
-    "- content：完整叙事（可跨越多轮对话）\n"
-    "- category：preference / promise / event / anniversary / emotion / habit / boundary / other 之一\n"
-    "- importance：0.0~1.0\n"
+    "Write key and content in the language of the excerpt; do not translate (a Chinese "
+    "conversation gives Chinese entries).\n"
     "\n"
-    "如果本片段没有值得记忆的内容，返回空数组 []。\n"
-    "只输出纯 JSON 数组，不加任何说明、不加 markdown 代码块：\n"
+    "Each entry has:\n"
+    "- key: short title (at most 20 characters)\n"
+    "- content: the full narrative (may span several turns)\n"
+    "- category: one of preference / promise / event / anniversary / emotion / habit / "
+    "boundary / other\n"
+    "- importance: 0.0~1.0\n"
+    "\n"
+    "If nothing in this excerpt is worth remembering, return an empty array [].\n"
+    "Output a pure JSON array only, with no explanation and no markdown code block:\n"
     '[{{"key":"...","content":"...","category":"...","importance":0.7}}]\n'
     "\n"
-    "对话片段：\n{chunk}"
+    "Conversation excerpt:\n{chunk}"
 )
 
 # ---------------------------------------------------------------------------
@@ -3885,7 +3900,7 @@ TOOLS = [
                         "MEMORY_AUTHOR env var, else none. On update only an explicit value "
                         "changes it (the header/env default never re-attributes an old row). "
                         "With append=true it never changes the stored author: it signs the "
-                        "appended text instead, e.g. author='f51' appends '〔f51〕补充：…'."
+                        "appended text instead, e.g. author='f51' appends '〔f51〕Update: …'."
                     ),
                 },
                 "key": {
@@ -4231,11 +4246,11 @@ TOOLS = [
         "description": (
             "Dedup / sync pass over the most recently updated memories (default 10). "
             f"Finds the most similar pair (via {OLLAMA_EMBED_MODEL} cosine) and suggests "
-            "merge (>0.85), 同步 resolve, or keep; also lists each row's key, "
+            "merge (>0.85), sync resolve, or keep; also lists each row's key, "
             "valence/arousal, decay_score and content so you can resolve/digest. "
             "Pairs already linked via same_event / supersedes are skipped. "
             "This is a housekeeping tool over recent rows, not a far-association "
-            "search — distant associations come from the wake-up 联想 hook. "
+            "search — distant associations come from the passive association hook. "
             "Optional: `min_sim` is the display threshold for that best pair (default 0.5; "
             "lower it, e.g. 0.3, to still get a pair when nothing is that close), "
             "`window` widens the recent-row window (2-40)."
@@ -4282,16 +4297,18 @@ TOOLS = [
     {
         "name": "extmcp_recall_session",
         "description": (
-            "拿到一个 session（通常是一次对话）的所有记忆碎片，按 created_at 升序——"
-            "用于**重建事件的完整时间轴**。"
-            "批量导入的对话常被 LLM 提取成多条独立记忆（一次约会可能被拆成「出门」「到达」「聊天」），"
-            "search 命中其中一条后，用这个工具拉出完整 session，就能还原原始叙事顺序和上下文。"
-            "输入 session_id（可从 search/list/breath 的结果里拿）。"
+            "Return every memory fragment of one session (usually one conversation), in "
+            "ascending created_at order, to **rebuild the full timeline of an event**. "
+            "Bulk-imported conversations are often split by the LLM into several separate "
+            "memories (one date may become 'left home', 'arrived', 'talked'). When a search "
+            "hits one of them, use this tool to pull the whole session and recover the "
+            "original order and context. "
+            "Takes a session_id (available in search / list results)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "session_id": {"type": "string", "description": "要召回的 session 标识"},
+                "session_id": {"type": "string", "description": "ID of the session to recall"},
             },
             "required": ["session_id"],
         },
@@ -4299,29 +4316,36 @@ TOOLS = [
     {
         "name": "extmcp_breath",
         "description": (
-            "主动呼吸：浮现当前权重最高的未解决记忆 + pinned 核心。"
-            "这是一个带有潜意识偏好、情感倾向和多样性采样的**模糊采样**工具——"
-            "适合在对话开始或想要回忆当前关注点时调用。"
-            "**不要**用它来精确查找特定的历史事件（那种场景请用 extmcp_search_memory）。"
-            "被浮现的每条记忆会按 0.3 折扣激活（activation_count += 0.3），"
-            "且 6 小时内同一条不会重复激活，避免回音壁效应。"
-            "输出里的 === CHRONICLE (编年) === 段是固定的分层总结带，"
-            "每次都端出最新的一条日记 / 周记 / 月记 / 年记（缺哪级就少哪行），"
-            "内容按行截断，要全文用 extmcp_get_memory 按行首 id 取；"
-            "这一段不参与激活，也不占用其余五段的篇幅预算。"
-            "WORKING 段先按 next_due 由近到远、再按更新时间排（过期超过 7 天的回落到按更新时间排，"
-            "行尾标〔已过期 N 天，疑似已完成未销账，请核对〕）。"
-            "工具路径上各段每行正文都有截断上限（WORKING 300 / WATCH 350 / CORE 300 / TOP 300 / PINNED 500 字，"
-            "尾注〔截断…〕，全文用 extmcp_get_memory 取）；各段先各露一行，第二行起按 working、watch、pinned、core、top 的顺序加深；"
-            "WORKING / WATCH 行尾带〔到期 MM-DD〕或〔已过期 N 天〕。"
-            "同事件的非主条与已被取代的旧条不在 CORE / WORKING / WATCH / TOP 段出现。"
+            "Active breath: surfaces the unresolved memories that currently weigh the most, plus "
+            "the pinned core. This is a **fuzzy sampling** tool with subconscious preferences, "
+            "emotional leanings and diversity sampling; call it at the start of a conversation "
+            "or when you want to recall what is on your mind now. "
+            "Do **not** use it to look up a specific past event (use extmcp_search_memory for "
+            "that). "
+            "Each surfaced memory is activated at a 0.3 discount (activation_count += 0.3), and "
+            "the same one is not activated again within 6 hours, to avoid an echo chamber. "
+            "The === CHRONICLE (day/week/month/year) === segment is a fixed band of layered "
+            "digests: it always shows the newest daily, weekly, monthly and yearly digest (a "
+            "level with none is simply missing). Rows are truncated; get the full text with "
+            "extmcp_get_memory and the id at the start of the row. This segment does not take "
+            "part in activation and does not use the length budget of the other five. "
+            "WORKING is sorted by next_due, nearest first, then by update time (rows more than "
+            "7 days overdue fall back to update-time order and end with "
+            "[overdue Nd, probably done but not closed; please check]). "
+            "On the tool path every row's body is capped (WORKING 300 / WATCH 350 / CORE 300 / "
+            "TOP 300 / PINNED 500 characters) and a cut row ends with [truncated, …]; "
+            "extmcp_get_memory returns the full text. Each segment first shows one row; from the "
+            "second row on they deepen in the order working, watch, pinned, core, top. "
+            "WORKING / WATCH rows end with [due MM-DD] or [overdue Nd] when next_due is set. "
+            "Non-main members of a same_event group and superseded entries do not appear in "
+            "CORE / WORKING / WATCH / TOP."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "limit": {
                     "type": "integer",
-                    "description": "浮现上限（默认 10，范围 1-20）",
+                    "description": "Maximum memories to surface (default 10, range 1-20)",
                 },
             },
             "additionalProperties": False,
@@ -4330,14 +4354,16 @@ TOOLS = [
     {
         "name": "extmcp_session_preview",
         "description": (
-            "拉取 Claude.ai 上最近活跃对话的预览列表（标题 + 最后活跃时间 + UUID）。"
-            "前台 Claude 没有跨对话的列表视野，这个工具补上这个盲区——"
-            "配合你自带的对话搜索，可以了解'最近在忙什么'。返回的 UUID 可以用对话搜索深入查看。"
+            "List previews of the most recently active conversations on Claude.ai (title, last "
+            "active time, UUID). Claude in the foreground app has no view across conversations; "
+            "this tool fills that blind spot. Together with your built-in conversation search it "
+            "shows what has been going on lately. Use a returned UUID with conversation search "
+            "to read further."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "limit": {"type": "integer", "description": "返回对话数（默认 10，范围 1-30）"},
+                "limit": {"type": "integer", "description": "Number of conversations to return (default 10, range 1-30)"},
             },
             "additionalProperties": False,
         },
@@ -4345,18 +4371,23 @@ TOOLS = [
     {
         "name": "extmcp_send_to_backend",
         "description": (
-            "给后台 nudge agent 发一条消息（异步）。默认消息进入收件箱，后台下次唤醒时读取并处理"
-            "（例如推送给 Sol、注入到对话、或写进记忆）。适合定时任务投递邮件总结、提醒等。"
-            "urgent=true 时走紧急通道：注入器约 30 秒内直接把消息作为用户消息插播进后台的对话流，"
-            "不等唤醒周期——只用于要紧的小事（急提醒、需要立刻推送/处理的情况），滥用会频繁打断后台。"
-            "这是单向投递，不会等待回复。"
+            "Send a message to the background nudge agent (asynchronous). By default it goes to "
+            "the inbox, and the background agent reads and handles it at its next wake-up (for "
+            "example: push it to Solenme, inject it into a conversation, or write it to memory). "
+            "Good for scheduled tasks that deliver mail summaries, reminders and so on. "
+            "urgent=true uses the urgent channel: within about 30 seconds the injector puts the "
+            "message straight into the background agent's conversation as a user message, without "
+            "waiting for the wake-up cycle. Use it only for small things that matter now (an "
+            "urgent reminder, something to push or handle at once); overuse keeps interrupting "
+            "the background agent. "
+            "Delivery is one-way and does not wait for a reply."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "message": {"type": "string", "description": "要发给后台的消息内容"},
-                "source": {"type": "string", "description": "来源标识（可选，如 'email-summary'、'scheduled-task'）"},
-                "urgent": {"type": "boolean", "description": "true=紧急插播（约 30s 内直达后台对话流）；默认 false=下次唤醒时处理"},
+                "message": {"type": "string", "description": "The message to send to the background agent"},
+                "source": {"type": "string", "description": "Source label (optional, e.g. 'email-summary', 'scheduled-task')"},
+                "urgent": {"type": "boolean", "description": "true = urgent, reaches the background conversation within about 30s; default false = handled at the next wake-up"},
             },
             "required": ["message"],
         },
@@ -4364,30 +4395,36 @@ TOOLS = [
     {
         "name": "extmcp_associate_config",
         "description": (
-            "联想浮现（被动 RAG）的总开关与条数上限。联想浮现是一条 hook 管道："
-            "后台每收到一条用户消息，都有小概率拿最近几轮对话当引子去检索记忆库，"
-            "把一两条陈年旧记忆无声地附加进上下文——不经过工具调用，也不显式注入，"
-            "像一个念头自己飘过来。检索会跳过最近 48 小时的记忆和 pinned 条目"
-            "（那些已经在别处曝光），但**不**跳过 archive / seabed：库底的旧货正是它的价值。"
-            "同一条记忆 24 小时内不会重复浮现，浮现也不会改写记忆权重。\n"
-            "无参调用=查询当前状态；带参调用=更新并返回新状态。"
-            "enabled 默认 false（装好也不生效，要谁想要谁自己打开）；"
-            "max_items 默认 3、合法范围 1-6，超界自动钳制——"
-            "每次实际浮现条数是 1 到上限之间的随机数，可能一条都没有。"
-            "调用方（/associate?limit=N）可以就单次请求把上限压得更低，但压不高："
-            "有效上限取两者较小值，max_items 始终是天花板。"
-            "配置存在 memory.db 里，服务重启后仍然有效。前台和后台都可以拨。"
+            "Master switch and item cap for associative surfacing (passive RAG), a hook pipeline: "
+            "each user message the background agent receives has a small chance of using the last "
+            "few turns as a cue to search the memory store and quietly add one or two old "
+            "memories to the context. There is no tool call and no explicit injection; it is like "
+            "a thought drifting in by itself. The search skips memories from the last 48 hours "
+            "and pinned entries (already shown elsewhere) but does **not** skip archive / "
+            "seabed: old things from the bottom of the store are the point. "
+            "The same memory does not surface twice within 24 hours, and surfacing does not "
+            "change memory weights.\n"
+            "Call without arguments to read the current state; with arguments to update it and "
+            "return the new state. "
+            "enabled defaults to false (installed but inactive until someone who wants it turns "
+            "it on). max_items defaults to 3, valid range 1-6, clamped when out of range; the "
+            "number surfaced each time is random between 1 and the cap, and may be none at all. "
+            "A caller (/associate?limit=N) can lower the cap for a single request but not raise "
+            "it: the effective cap is the smaller of the two, so max_items is always the "
+            "ceiling. "
+            "The setting is stored in memory.db and survives a service restart. Both the "
+            "foreground and the background may change it."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "enabled": {
                     "type": "boolean",
-                    "description": "true=开启联想浮现，false=关闭（默认关闭）。省略=不改动",
+                    "description": "true = turn associative surfacing on, false = off (default off). Omit = unchanged",
                 },
                 "max_items": {
                     "type": "integer",
-                    "description": "单次浮现条数上限，1-6，超界钳制（默认 3）。省略=不改动",
+                    "description": "Cap on items surfaced at once, 1-6, clamped (default 3). Omit = unchanged",
                 },
             },
             "additionalProperties": False,
@@ -4559,7 +4596,7 @@ def _content_preview(content: str, n: int = 50) -> str:
     content = content or ""
     if len(content) <= n:
         return content
-    return f"{content[:n]}…（共 {len(content)} 字）"
+    return f"{content[:n]}… ({len(content)} chars in full)"
 
 
 def _save_result(rec: MemoryRecord, final_tier: str, final_until: str,
@@ -4816,7 +4853,7 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                 if explicit_id:
                     raise ValueError(
                         f"id not found: {memory_id!r}; creating a new memory "
-                        "requires both key and content (id 不存在，创建需要 key 和 content)"
+                        "requires both key and content"
                     )
                 raise ValueError("key and content are required to create a memory")
             if explicit_id:
@@ -4872,7 +4909,7 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
         if is_update:
             note += "; unspecified fields preserved"
         if auto_archived:
-            note = "working/watch 记忆已结案，自动归档 (tier→archive)；" + note
+            note = "working/watch memory resolved, auto-archived (tier→archive); " + note
         if notes:
             note += "; " + "; ".join(notes)
         rec = store.get_memory(memory_id) or rec
@@ -5004,8 +5041,8 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
             "items": items,
             "multi_hit_sessions": multi_hit,
             "hint": (
-                "相同 session_id 的多条命中通常来自同一对话被拆成的碎片；"
-                "用 extmcp_recall_session(session_id) 可以拉出完整时间轴。"
+                "Several hits with the same session_id are usually fragments of one "
+                "conversation; extmcp_recall_session(session_id) returns the full timeline."
                 if multi_hit else ""
             ),
         }
@@ -5165,46 +5202,51 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
 
             memory_block = "\n\n".join(
                 f"[{i + 1}] category={r.category} | importance={r.importance} | updated={r.updated_at}\n"
-                f"  标题: {r.key}\n"
-                f"  内容: {r.content}"
+                f"  title: {r.key}\n"
+                f"  content: {r.content}"
                 for i, r in enumerate(recent)
             )
 
             prompt = (
-                "你是一个记忆整理助手。下面是一个AI伙伴记录下来的一组记忆,记录了它与用户之间发生的事情。\n"
-                "请你把这些记忆整理成一份温暖的中文笔记。\n\n"
-                "=== 叙述手法(非常重要) ===\n"
-                "用客观第三人称叙述已经发生的事件,就像在写一本日记的摘要。\n"
-                "正确示范:\n"
-                "- \"Sol在4月10号聊到了自己最近在做的项目\"\n"
+                "You organize memories. Below is a set of memories recorded by an AI companion "
+                "about what happened between it and its user.\n"
+                "Turn them into one warm set of notes. Write the output in Chinese "
+                "(Simplified), full-width punctuation.\n\n"
+                "=== Narration (very important) ===\n"
+                "Tell what has already happened in an objective third person, like the summary "
+                "of a diary.\n"
+                "Right:\n"
+                "- \"Solenme 在 4 月 10 号聊到了自己最近在做的项目\"\n"
                 "- \"他们讨论了关于记忆系统的设计思路\"\n"
                 "- \"对话中能感受到一种轻松愉快的氛围\"\n"
-                "错误示范:\n"
-                "- \"我最近在研究AI\"(禁止用第一人称)\n"
-                "- \"这位朋友最近很忙\"(不要用\"这位朋友\"这种称呼)\n"
-                "- \"你最近过得怎么样\"(不要对着读者说话)\n\n"
-                "=== 风格规则 ===\n"
-                "- 语气温暖放松,像翻看自己的私人笔记\n"
-                "- 用口语化的表达,不要公文腔\n"
-                "- 直接叙述发生了什么,不要评价或分析人物\n\n"
-                "=== 输出格式(严格遵守) ===\n"
-                "输出必须且只能包含以下4个部分,每段以\"## \"开头:\n\n"
+                "Wrong:\n"
+                "- \"我最近在研究 AI\" (no first person)\n"
+                "- \"这位朋友最近很忙\" (do not call anyone \"这位朋友\")\n"
+                "- \"你最近过得怎么样\" (do not address the reader)\n\n"
+                "=== Style ===\n"
+                "- Warm and relaxed, like leafing through one's own private notes\n"
+                "- Everyday spoken wording, nothing bureaucratic\n"
+                "- Say directly what happened; do not judge or analyze the people\n\n"
+                "=== Output format (follow strictly) ===\n"
+                "The output contains exactly the following 4 sections and nothing else. Each "
+                "starts with \"## \"; copy the Chinese headings exactly, and replace the line "
+                "under each heading with your text:\n\n"
                 "## 最近在聊什么\n"
-                "用2-3句话概括最近对话中的主要话题。\n\n"
+                "(2-3 sentences: the main topics of recent conversations)\n\n"
                 "## 比较重要的事\n"
-                "用2-3句话提一下反复出现或被强调的事情。\n\n"
+                "(2-3 sentences: things that came up repeatedly or were stressed)\n\n"
                 "## 新鲜事\n"
-                "用2-3句话说说最近具体发生了什么。\n\n"
+                "(2-3 sentences: what concretely happened recently)\n\n"
                 "## 整体氛围\n"
-                "用1-2句话描述这些记忆整体给人的感觉。\n\n"
-                "=== 禁止事项 ===\n"
-                "- 禁止使用\"我\"\"你\"\"这位朋友\"等人称\n"
-                "- 禁止输出任何记忆id字符串\n"
-                "- 禁止写前言、解释或总结性收尾\n"
-                "- 4个部分正文总长度不超过1200字\n\n"
-                f"以下是最近 {len(recent)} 条记忆(按更新时间倒序):\n\n"
+                "(1-2 sentences: the overall feeling these memories give)\n\n"
+                "=== Forbidden ===\n"
+                "- Do not use \"我\", \"你\", \"这位朋友\" or similar forms of address\n"
+                "- Do not output any memory id string\n"
+                "- No preamble, explanation or closing summary\n"
+                "- The 4 sections together must not exceed 1200 Chinese characters\n\n"
+                f"Here are the {len(recent)} most recent memories (newest update first):\n\n"
                 f"{memory_block}\n\n"
-                "现在请生成总结:"
+                "Now write the notes in Simplified Chinese:"
             )
 
             if SUMMARIZE_DRY_RUN:
@@ -5367,12 +5409,12 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                     best_pair = (ids_with_emb[i], ids_with_emb[j])
 
         rec_map = {r.id: r for r in recs}
-        lines = [f"# Dream — 记忆自省\n\n共分析 {len(recs)} 条记忆\n"]
+        lines = [f"# Dream: memory self-review\n\n{len(recs)} memories analyzed\n"]
         if skipped_linked:
-            lines.append(f"（已跳过 {skipped_linked} 对已建立关联的记忆）\n")
+            lines.append(f"(skipped {skipped_linked} already linked pairs)\n")
 
         if best_pair and best_sim > min_sim:
-            lines.append(f"## 最强关联对 (相似度 {best_sim:.3f})\n")
+            lines.append(f"## Strongest pair (similarity {best_sim:.3f})\n")
             for mid in best_pair:
                 if mid in rec_map:
                     r = rec_map[mid]
@@ -5387,35 +5429,37 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
             if best_sim > 0.85:
                 suggestion = "merge"
             elif r1 and r2 and (r1.resolved != r2.resolved):
-                suggestion = "同步 resolve"
+                suggestion = "sync resolve"
             else:
                 suggestion = "keep"
             lines.append(
-                f"→ 建议: {suggestion} | ids: {best_pair[0]}, {best_pair[1]}\n"
+                f"→ suggestion: {suggestion} | ids: {best_pair[0]}, {best_pair[1]}\n"
             )
             # Author signal — annotation only, never an automatic link.
             if r1 and r2 and r1.author and r2.author:
                 if r1.author != r2.author:
                     lines.append(
-                        f"> 作者不同（{r1.author} / {r2.author}）：可能是两个循环各记了"
-                        "同一件事 → 若属实，用 extmcp_link_memory(rel='same_event') "
-                        "把非主条挂到主条下。\n"
+                        f"> Different authors ({r1.author} / {r2.author}): two loops may each have "
+                        "recorded the same event → if so, use "
+                        "extmcp_link_memory(rel='same_event') to attach the non-main entry "
+                        "to the main one.\n"
                     )
                 else:
                     lines.append(
-                        f"> 同一作者（{r1.author}）：更像同一写手的重复记录或续写 → "
-                        "考虑合并，或用 supersedes 标出新旧。\n"
+                        f"> Same author ({r1.author}): more likely a repeat or a continuation by "
+                        "one writer → consider merging, or mark old and new with "
+                        "supersedes.\n"
                     )
             lines.append(
-                "> 这两条记忆在语义上紧密相连，可以考虑整合、标记 resolved，"
-                "或用 extmcp_save_memory 写下新的感受。\n"
+                "> These two memories are close in meaning. Consider merging them, marking one "
+                "resolved, or writing down a new impression with extmcp_save_memory.\n"
             )
         else:
             lines.append(
-                f"（当前记忆尚无相似度 >{min_sim:g} 的关联对，或 embedding 尚未生成）\n"
+                f"(no pair with similarity >{min_sim:g} among these memories, or embeddings are not ready yet)\n"
             )
 
-        lines.append("## 所有记忆概览\n")
+        lines.append("## All memories in this window\n")
         for rec in recs:
             lines.append(
                 f"- **[{rec.key}]** id={rec.id} {_author_tag(rec)}"
@@ -5427,8 +5471,8 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
 
         lines.append(
             "---\n"
-            "- 用 `extmcp_save_memory` 传 `resolved=true` 或 `digested=true` 可大幅降低衰减权重。\n"
-            "- 用 `extmcp_save_memory` 传 `pinned=true` 可将记忆永久置顶（decay_score=999）。"
+            "- `extmcp_save_memory` with `resolved=true` or `digested=true` greatly lowers the decay weight.\n"
+            "- `extmcp_save_memory` with `pinned=true` pins a memory permanently (decay_score=999)."
         )
         return [{"type": "text", "text": "\n".join(lines)}]
 
@@ -5468,13 +5512,16 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
             )}]
 
         split_prompt = (
-            "你是一个记忆整理助手。请把下面的日记/长文拆分成 2-6 条独立的记忆记录。\n"
-            "每条记录包含：key（简短标题，≤20字）、content（具体内容）、"
-            "category（preference/promise/event/anniversary/emotion/habit/boundary/other 之一）、"
-            "importance（0.0~1.0）、valence（0.0~1.0，情感效价）、arousal（0.0~1.0，唤醒度）。\n"
-            "只输出纯 JSON 数组，不加任何说明：\n"
+            "You organize memories. Split the diary entry or long text below into 2-6 "
+            "independent memory records.\n"
+            "Each record has: key (short title, at most 20 characters), content (the details), "
+            "category (one of preference/promise/event/anniversary/emotion/habit/boundary/other), "
+            "importance (0.0~1.0), valence (0.0~1.0, emotional tone, 0 = negative, 1 = positive), "
+            "arousal (0.0~1.0, activation level, 0 = calm, 1 = agitated or excited).\n"
+            "Keep each piece in the source language (key and content); do not translate.\n"
+            "Output a pure JSON array only, with no explanation:\n"
             '[{"key":"...","content":"...","category":"...","importance":0.7,"valence":0.6,"arousal":0.4}]\n\n'
-            f"文本：\n{content[:3000]}"
+            f"Text:\n{content[:3000]}"
         )
 
         try:
@@ -5625,10 +5672,10 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
         else:
             state = _associate_get_config(store)
         note = (
-            "联想浮现已开启：后台每条用户消息有约 15% 概率触发一次检索，"
-            f"命中时随机浮现 1-{state['max_items']} 条旧记忆。"
+            "Associative surfacing is on: each background user message has about a 15% chance "
+            f"of triggering a search; a hit surfaces a random 1-{state['max_items']} old memories."
             if state["enabled"] else
-            "联想浮现当前关闭：/associate 端点一律空响应，hook 不做任何事。"
+            "Associative surfacing is off: /associate always answers empty and the hook does nothing."
         )
         return [{"type": "text", "text": json.dumps({
             "ok": True,
