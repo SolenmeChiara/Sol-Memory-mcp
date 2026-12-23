@@ -176,7 +176,7 @@ MMR_POOL_MULT: int = int(os.environ.get("MMR_POOL_MULT", "4"))              # po
 MMR_MIN_CANDIDATES: int = int(os.environ.get("MMR_MIN_CANDIDATES", "5"))    # below this MMR is skipped
 
 # ---- Digested-row retention ----
-DIGESTED_PRUNE_DAYS: int = int(os.environ.get("DIGESTED_PRUNE_DAYS", "90"))                  # hard-delete digested rows older than this
+DIGESTED_PRUNE_DAYS: int = int(os.environ.get("DIGESTED_PRUNE_DAYS", "0"))                   # hard-delete digested rows older than this; 0 = never
 DIGESTED_PRUNE_INTERVAL_HOURS: float = float(os.environ.get("DIGESTED_PRUNE_INTERVAL_HOURS", "24"))  # daemon sweep interval
 
 # ---- Backup & WAL maintenance ----
@@ -322,12 +322,15 @@ def _start_maintenance_daemon(store: "MemoryStore", db_path: Path) -> None:
         target = backups_dir / f"memory-{stamp}.db"
         if target.exists():
             return  # today's already done
-        dst = sqlite3.connect(str(target))
+        part = target.with_suffix(".partial")
+        part.unlink(missing_ok=True)
+        dst = sqlite3.connect(str(part))
         try:
             with store._lock:
                 store.conn.backup(dst)
         finally:
             dst.close()
+        os.replace(part, target)   # only a finished copy gets the dated name
         old_files = sorted(backups_dir.glob("memory-????-??-??.db"))
         keep = set(old_files[-BACKUP_KEEP:])
         # Monthly anchors: the earliest dated copy of each of the newest
@@ -354,8 +357,9 @@ def _start_maintenance_daemon(store: "MemoryStore", db_path: Path) -> None:
         with store._lock:
             cur = store.conn.execute(
                 "UPDATE memories SET tier='archive', tier_until='' "
-                "WHERE tier='watch' AND tier_until != '' AND tier_until < ?",
-                (now_iso,),
+                "WHERE tier='watch' AND tier_until != '' AND tier_until < ? "
+                "AND NOT (resolved=0 AND COALESCE(next_due,'') >= ?)",
+                (now_iso, _toronto_today().isoformat()),
             )
             store.conn.commit()
             n = cur.rowcount
@@ -852,7 +856,17 @@ RELATION_MAX_HOPS = 5
 # parameter-free; splice as `AND id NOT IN (<this>)`. Pinned exemption is the
 # caller's job.
 RELATION_EXCLUDED_IDS_SQL = (
-    "SELECT src_id FROM memory_relations WHERE rel = 'same_event' "
+    "SELECT e.src_id FROM memory_relations e "
+    "JOIN memories c ON c.id = e.src_id JOIN memories d ON d.id = e.dst_id "
+    "WHERE e.rel = 'same_event' "
+    # an active member stays visible when its main is closed or in a quieter tier
+    "AND NOT (COALESCE(c.tier,'') IN ('working','watch','core') AND "
+    "(d.resolved = 1 OR d.digested = 1 "
+    "OR COALESCE(d.tier,'') NOT IN ('working','watch','core') "
+    "OR (c.tier = 'working' AND d.tier <> 'working'))) "
+    # a member that also supersedes its main is the current version: keep it
+    "AND NOT EXISTS (SELECT 1 FROM memory_relations s WHERE s.rel = 'supersedes' "
+    "AND s.src_id = e.src_id AND s.dst_id = e.dst_id) "
     "UNION SELECT dst_id FROM memory_relations WHERE rel = 'supersedes'"
 )
 
@@ -2040,6 +2054,27 @@ class MemoryRecord:
     decay_score: float = 0.0
 
 
+class _TxLock:
+    """RLock that rolls the shared connection back when its block raises, so a
+    failed write never leaves a transaction open on it."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self._rlock = threading.RLock()
+        self._conn = conn
+
+    def __enter__(self):
+        self._rlock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is not None and self._conn.in_transaction:
+                self._conn.rollback()
+        finally:
+            self._rlock.release()
+        return False
+
+
 class MemoryStore:
     def __init__(
         self, db_path: Path, vector_weight: float = 0.7, keyword_weight: float = 0.3
@@ -2056,7 +2091,7 @@ class MemoryStore:
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False,
                                     timeout=15)
         self.conn.row_factory = sqlite3.Row
-        self._lock = threading.RLock()
+        self._lock = _TxLock(self.conn)
         with self._lock:
             self.conn.execute("PRAGMA busy_timeout=15000")
             self.conn.execute("PRAGMA journal_mode=WAL")
@@ -2301,6 +2336,8 @@ class MemoryStore:
         never a half-built one.
         """
         t0 = _time_mod.monotonic()
+        with self._emb_lock:
+            self._emb_dirty = False   # before the read: a write during the rebuild re-marks it
         with self._lock:
             rows = self.conn.execute(
                 "SELECT id, embedding FROM memories "
@@ -2328,7 +2365,6 @@ class MemoryStore:
                 self._emb_matrix = None
                 self._emb_ids = []
                 self._emb_version += 1
-                self._emb_dirty = False
             sys.stderr.write(f"[memstore] rebuild_emb_index: empty ({_time_mod.monotonic()-t0:.3f}s)\n")
             return
 
@@ -2352,7 +2388,6 @@ class MemoryStore:
             self._emb_matrix = matrix
             self._emb_ids = ids
             self._emb_version += 1
-            self._emb_dirty = False
 
         sys.stderr.write(
             f"[memstore] rebuild_emb_index: {write_idx} vecs, dim={dim}, "
@@ -2369,7 +2404,11 @@ class MemoryStore:
             else:
                 dirty = False
         if dirty:
-            self._rebuild_emb_index()
+            try:
+                self._rebuild_emb_index()
+            except Exception:
+                self._mark_emb_dirty()   # the flag was cleared up front; retry on the next search
+                raise
 
         with self._emb_lock:
             matrix = self._emb_matrix
@@ -2405,6 +2444,8 @@ class MemoryStore:
         extmcp_recall_session), they can go. Keeping them forever bloats the
         db without helping search (they're filtered out everywhere).
         """
+        if threshold_days <= 0:
+            return 0
         cutoff = (datetime.now(timezone.utc) - timedelta(days=threshold_days)).isoformat()
         with self._lock:
             # Drop relation edges of the rows about to go (both directions),
@@ -2541,8 +2582,9 @@ class MemoryStore:
         nothing the caller did not name. Column names come from a fixed
         handler-side whitelist, never from user input, so the f-string carries
         no injection surface; every value is bound as a parameter.
-        Deliberately does NOT call _mark_emb_dirty(): the embedding column is
-        never in *fields* (the background embed worker marks it itself).
+        Deliberately does NOT call _mark_emb_dirty(): the one caller that puts
+        embedding in *fields* (save_memory, clearing it when the text changes)
+        marks it itself.
         """
         if not fields:
             return
@@ -4455,11 +4497,16 @@ def _bg_memory_update(store: MemoryStore, mid: str, txt: str | None,
                 return
             txt = str(row[0] or "")
         emb = _call_ollama_embedding(txt) if run_embed else []
+        if emb:
+            with store._lock:
+                store.conn.execute(
+                    "UPDATE memories SET embedding=? WHERE id=? AND content=?",
+                    (_pack_embedding(emb), mid, txt),
+                )
+                store.conn.commit()
+            store._mark_emb_dirty()
         updates: list[str] = []
         params: list[Any] = []
-        if emb:
-            updates.append("embedding=?")
-            params.append(_pack_embedding(emb))
         if do_valence or do_arousal:
             v, a = _analyze_emotion(txt)
             if do_valence:
@@ -4476,8 +4523,6 @@ def _bg_memory_update(store: MemoryStore, mid: str, txt: str | None,
                     tuple(params),
                 )
                 store.conn.commit()
-            if emb:
-                store._mark_emb_dirty()
     except Exception as exc:
         sys.stderr.write(f"[memory-mcp] bg update failed for {mid}: {exc}\n")
         sys.stderr.flush()
@@ -4590,6 +4635,13 @@ def _create_memory_record(
         "tier": final_tier, "tier_until": final_until,
         "auto_archived": auto_archived, "bg_parts": bg_parts,
     }
+
+
+def _as_bool(v: Any) -> bool:
+    """bool() that reads the strings 'false' / '0' / 'no' / '' as False."""
+    if isinstance(v, str):
+        return v.strip().lower() not in ("", "0", "false", "no", "off", "null", "none")
+    return bool(v)
 
 
 def _content_preview(content: str, n: int = 50) -> str:
@@ -4729,7 +4781,7 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
 
         key = str(args["key"]).strip() if _given("key") else ""
         content = str(args["content"]).strip() if _given("content") else ""
-        append_mode = bool(args.get("append") or False)
+        append_mode = _as_bool(args.get("append"))
 
         memory_id = str(args.get("id", "") or "").strip()
         explicit_id = bool(memory_id)
@@ -4756,19 +4808,21 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
         is_update = existing_rec is not None
 
         resolved_given = _given("resolved")
-        resolved_val = bool(args["resolved"]) if resolved_given else False
+        resolved_val = _as_bool(args["resolved"]) if resolved_given else False
         notes: list[str] = []
 
         if is_update:
             # ---- UPDATE: narrow write of exactly the fields that were sent ----
             # Anything omitted keeps its stored value (key/content included);
-            # memory_kind, activation_count, last_active and embedding are
-            # never touched here.
+            # memory_kind, activation_count and last_active are never touched
+            # here; embedding is only cleared when the text changes.
             fields: dict[str, Any] = {}
             if key:
                 fields["key"] = key
             if content and not append_mode:
                 fields["content"] = content
+                if content != existing_rec.content:
+                    fields["embedding"] = b""   # refilled by the bg thread or the daily reindex
             if _given("category"):
                 new_category = str(args["category"]).strip()
                 if new_category:          # empty string = "no opinion", keep old
@@ -4780,11 +4834,11 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
             if _given("arousal"):
                 fields["arousal"] = float(args["arousal"])
             if _given("pinned"):
-                fields["pinned"] = int(bool(args["pinned"]))
+                fields["pinned"] = int(_as_bool(args["pinned"]))
             if resolved_given:
                 fields["resolved"] = int(resolved_val)
             if _given("digested"):
-                fields["digested"] = int(bool(args["digested"]))
+                fields["digested"] = int(_as_bool(args["digested"]))
             if _given("session_id"):
                 fields["session_id"] = str(args["session_id"]).strip()
             if next_due_given:
@@ -4796,7 +4850,7 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
             # append=true never touches the column: an explicit author there
             # signs the appended text instead (〔tag〕 prefix, added once).
             explicit_author = _explicit_author(args)
-            if explicit_author and not append_mode:
+            if explicit_author and not append_mode and (content or not fields):
                 fields["author"] = explicit_author
             append_text = content
             if append_mode and content and explicit_author:
@@ -4805,7 +4859,7 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                     append_text = sig + append_text
             # Same invariant upsert_memory enforces: a pinned memory is max-important.
             final_pinned = (
-                bool(args["pinned"]) if _given("pinned") else existing_rec.pinned
+                _as_bool(args["pinned"]) if _given("pinned") else existing_rec.pinned
             )
             if final_pinned:
                 fields["importance"] = 1.0
@@ -4818,7 +4872,7 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                     store.conn.execute(
                         "UPDATE memories SET content = "
                         "rtrim(content, char(32, 9, 10, 13)) || char(10) || ?, "
-                        "updated_at = ? WHERE id = ?",
+                        "embedding = X'', updated_at = ? WHERE id = ?",
                         (append_text, datetime.now(timezone.utc).isoformat(), memory_id),
                     )
                     store.conn.commit()
@@ -4834,6 +4888,7 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
             # re-run on update (omitted valence/arousal = keep what's stored).
             do_embed = rec.content != existing_rec.content
             if do_embed:
+                store._mark_emb_dirty()
                 # txt=None → the bg thread re-reads the row, so back-to-back
                 # appends each embed the freshest full text.
                 threading.Thread(
@@ -5046,6 +5101,11 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                 if multi_hit else ""
             ),
         }
+        if query_embedding is None:
+            out_payload["warning"] = (
+                "embedding service did not answer: keyword matches only, so a low or "
+                "zero count does not mean the memory is missing"
+            )
         if author_filter:
             # Folding may surface a group's main even when only a member matched
             # the filter; say so rather than silently showing another author.
@@ -5511,6 +5571,12 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                 ensure_ascii=False,
             )}]
 
+        if len(content) > 3000:
+            raise ValueError(
+                f"grow reads at most 3000 characters and got {len(content)}; nothing was "
+                "saved. Send it in parts, or store the full text with extmcp_save_memory."
+            )
+
         split_prompt = (
             "You organize memories. Split the diary entry or long text below into 2-6 "
             "independent memory records.\n"
@@ -5534,8 +5600,18 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                 items = [items]
         except Exception as e:
             return [{"type": "text", "text": json.dumps(
-                {"ok": False, "error": f"split failed: {e}"}, ensure_ascii=False
+                {"ok": False, "error": f"split failed, nothing saved: {e}"}, ensure_ascii=False
             )}]
+        try:
+            items = [i for i in items[:6]
+                     if isinstance(i, dict) and str(i.get("content", "")).strip()]
+            for i in items:
+                for f_, d_ in (("importance", 0.5), ("valence", 0.5), ("arousal", 0.3)):
+                    i[f_] = float(d_ if i.get(f_) is None else i[f_])
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"split returned bad numbers, nothing saved: {e}") from None
+        if not items:
+            raise ValueError("split returned no usable records; nothing was saved")
 
         saved_ids: list[str] = []
         for item in items[:6]:
@@ -6119,7 +6195,13 @@ def _run_http(store: MemoryStore, host: str, port: int, open_browser: bool = Fal
                 self.wfile.write(b'{"error":"invalid JSON"}')
                 return
 
-            data = self._normalize_phone_data(raw)
+            if not isinstance(raw, dict):
+                self._send_json(400, {"error": "expected a JSON object"})
+                return
+            data = {
+                k: json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v
+                for k, v in self._normalize_phone_data(raw).items()
+            }
             ts = data.get("timestamp") or datetime.now(timezone.utc).isoformat()
 
             # Tri-state lock flag: NULL = not reported, else 0/1.
@@ -6482,7 +6564,7 @@ def _run_http(store: MemoryStore, host: str, port: int, open_browser: bool = Fal
                     "SELECT COUNT(*) FROM memories WHERE memory_kind='long_term' AND digested = 1"
                 ).fetchone()[0]
                 cutoff = (datetime.now(timezone.utc) - timedelta(days=DIGESTED_PRUNE_DAYS)).isoformat()
-                digested_stale = store.conn.execute(
+                digested_stale = 0 if DIGESTED_PRUNE_DAYS <= 0 else store.conn.execute(
                     "SELECT COUNT(*) FROM memories WHERE memory_kind='long_term' AND digested = 1 "
                     "AND COALESCE(NULLIF(last_active, ''), updated_at, created_at) < ?",
                     (cutoff,),
@@ -6589,7 +6671,7 @@ def _run_http(store: MemoryStore, host: str, port: int, open_browser: bool = Fal
                 data = json.loads(body.decode("utf-8", errors="replace") or "{}")
             except json.JSONDecodeError:
                 data = {}
-            days = max(1, int(data.get("days", DIGESTED_PRUNE_DAYS) or DIGESTED_PRUNE_DAYS))
+            days = int(data.get("days") or DIGESTED_PRUNE_DAYS)
             n = store.prune_stale_digested(days)
             self._send_json(200, {"ok": True, "deleted": n, "threshold_days": days})
 

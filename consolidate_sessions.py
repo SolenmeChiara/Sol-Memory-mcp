@@ -480,6 +480,8 @@ def write_merged(
                      earliest_ts, now, v_agg, a_agg, now),
                 )
                 inserted += 1
+            if inserted == 0:
+                raise RuntimeError("model returned no usable record; fragments left as they are")
             placeholders = ",".join("?" * len(frag_ids))
             conn.execute(
                 f"UPDATE memories SET digested = 1, updated_at = ? WHERE id IN ({placeholders})",
