@@ -39,7 +39,7 @@ python memory_mcp.py --http --port 3456 --db ./memory.db
 
 > **First run**: `start_http.bat` runs `first_run_setup.py` before the server. If no `.env` exists it walks you through a tiny interactive setup (Ollama URL + an optional OpenAI-compatible cloud-parse key) and writes a commented `.env`; on every later launch it's a silent no-op. The wizard also drops a one-shot `.first_run_open` marker so the import page opens in your browser exactly once — subsequent restarts don't pop a tab (pass `--open-browser` to force it, e.g. for debugging).
 
-> **Security note**: the HTTP server has no authentication. Keep it on localhost / a private overlay network (Tailscale etc.); do not expose port 3456 to the public internet.
+> **Security note**: the HTTP server has no authentication. Keep it on localhost / a private overlay network (Tailscale etc.); do not expose port 3456 to the public internet. If you do put it behind a Cloudflare tunnel, requests arriving that way are refused unless they come from the addresses Anthropic publishes for connectors and ask for `/` or `/mcp`; `MEMORY_TUNNEL_ALLOW` (comma-separated networks) changes the list. Those addresses are shared by all Claude users, so this narrows the door, it is not a login.
 
 > **WSL / Windows warning**: never let processes on both sides of the WSL boundary open the SQLite file directly — WAL shared memory does not survive the 9P filesystem, whichever side opens the DB first locks the other out with `disk I/O error`. Run this server on the side that owns the file and let everything else talk to the HTTP port.
 
@@ -317,7 +317,7 @@ start_http.bat
 python memory_mcp.py --http --port 3456 --db ./memory.db
 ```
 
-> **安全提示**：HTTP 服务没有鉴权。请保持在 localhost / 私有组网（Tailscale 等）内使用，不要把 3456 端口暴露到公网。
+> **安全提示**：HTTP 服务没有鉴权。请保持在 localhost / 私有组网（Tailscale 等）内使用，不要把 3456 端口暴露到公网。如果确实挂在 Cloudflare 隧道后面，从隧道进来的请求只放行 Anthropic 公布的连接器地址，并且只能访问 `/` 和 `/mcp`；放行名单用 `MEMORY_TUNNEL_ALLOW`（逗号分隔的网段）改。这些地址所有 Claude 用户共用，所以这只是把门收窄，不算登录。
 
 > **WSL / Windows 警告**：绝不要让 WSL 边界两侧的进程直接打开同一个 SQLite 文件——WAL 共享内存跨不过 9P 文件系统，谁先开库谁独占，另一侧一律报 `disk I/O error`。让本服务跑在文件所在的那一侧，其他一切走 HTTP 端口。
 

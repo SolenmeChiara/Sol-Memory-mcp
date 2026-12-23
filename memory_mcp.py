@@ -10,6 +10,7 @@ Default database path: ./memory.db
 from __future__ import annotations
 
 import contextvars
+import ipaddress
 import json
 import math
 import os
@@ -174,6 +175,37 @@ SEARCH_ABS_FLOOR: float = float(os.environ.get("SEARCH_ABS_FLOOR", "0.15")) # ab
 MMR_LAMBDA: float = float(os.environ.get("MMR_LAMBDA", "0.7"))              # MMR weight on relevance vs diversity
 MMR_POOL_MULT: int = int(os.environ.get("MMR_POOL_MULT", "4"))              # pool = max(limit * MMR_POOL_MULT, 20)
 MMR_MIN_CANDIDATES: int = int(os.environ.get("MMR_MIN_CANDIDATES", "5"))    # below this MMR is skipped
+
+# ---- Public (tunnel) access ----
+# The server has no login. Requests that arrive through a Cloudflare tunnel are
+# public, so only these networks may use them, and only for the MCP endpoints.
+# Default: the addresses Anthropic publishes for claude.ai connectors
+# (platform.claude.com/docs/en/api/ip-addresses). "*" turns the check off.
+TUNNEL_ALLOW: str = os.environ.get("MEMORY_TUNNEL_ALLOW", "160.79.104.0/21,153.61.216.0/21")
+TUNNEL_PATHS = frozenset({"/", "/mcp"})
+
+
+def _tunnel_verdict(headers: Any, path: str, allow: str) -> str:
+    """"" when the request may pass, else a short reason for refusing it.
+
+    Cloudflare sets these headers itself and overwrites any a client sends;
+    local and private-network callers never carry them."""
+    if not any(headers.get(h) for h in ("Cf-Connecting-Ip", "Cf-Connecting-Ipv6", "Cf-Ray", "Cf-Visitor")):
+        return ""
+    if allow.strip() == "*":
+        return ""
+    raw = (headers.get("Cf-Connecting-Ip") or "").strip()
+    try:
+        ip = ipaddress.ip_address(raw)
+        nets = [ipaddress.ip_network(n.strip()) for n in allow.split(",") if n.strip()]
+    except ValueError:
+        return "unreadable address"
+    if not any(ip.version == n.version and ip in n for n in nets):
+        return f"address {ip} not allowed"
+    if path.split("?")[0] not in TUNNEL_PATHS:
+        return "path not served through the tunnel"
+    return ""
+
 
 # ---- Digested-row retention ----
 DIGESTED_PRUNE_DAYS: int = int(os.environ.get("DIGESTED_PRUNE_DAYS", "0"))                   # hard-delete digested rows older than this; 0 = never
@@ -5867,6 +5899,18 @@ def _run_http(store: MemoryStore, host: str, port: int, open_browser: bool = Fal
         daemon_threads = True
 
     class McpHandler(BaseHTTPRequestHandler):
+
+        def parse_request(self) -> bool:
+            """Refuse public requests before any handler, whatever the verb."""
+            if not super().parse_request():
+                return False
+            why = _tunnel_verdict(self.headers, self.path, TUNNEL_ALLOW)
+            if not why:
+                return True
+            self.close_connection = True
+            sys.stderr.write(f"[memory-mcp] refused tunnel request: {why}\n")
+            self._send_json(403, {"error": "forbidden"})
+            return False
 
         def _request_author(self) -> str:
             """Per-request default writer tag: X-Memory-Author header, else
