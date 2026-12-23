@@ -6103,7 +6103,7 @@ def _run_http(store: MemoryStore, host: str, port: int, open_browser: bool = Fal
                 )
                 store.conn.execute(
                     "DELETE FROM phone_status WHERE id NOT IN "
-                    "(SELECT id FROM phone_status ORDER BY id DESC LIMIT 100)"
+                    "(SELECT id FROM phone_status ORDER BY id DESC LIMIT 1500)"
                 )
                 store.conn.commit()
 
