@@ -3867,7 +3867,9 @@ TOOLS = [
             "(working/watch/core/archive/seabed; '' = ordinary). On update, an omitted `tier` "
             "keeps the existing tier. Passing resolved=true on a `working` or `watch` memory auto-archives "
             "it (tier→archive). Optional `author` tags who wrote the entry (see the param); "
-            "on update an omitted author keeps the stored one."
+            "on update an omitted author keeps the stored one. append + author = a signed "
+            "append: the appended text gets a 〔author〕 prefix and the entry's original "
+            "author is kept."
         ),
         "inputSchema": {
             "type": "object",
@@ -3881,7 +3883,9 @@ TOOLS = [
                         "are accepted. "
                         "Omitted on create → the X-Memory-Author request header, else the "
                         "MEMORY_AUTHOR env var, else none. On update only an explicit value "
-                        "changes it (the header/env default never re-attributes an old row)."
+                        "changes it (the header/env default never re-attributes an old row). "
+                        "With append=true it never changes the stored author: it signs the "
+                        "appended text instead, e.g. author='f51' appends '〔f51〕补充：…'."
                     ),
                 },
                 "key": {
@@ -3900,7 +3904,9 @@ TOOLS = [
                     "description": (
                         "Update only: append `content` to the stored text "
                         "(old.rstrip() + newline + new) instead of replacing it. "
-                        "No date stamp is added — write your own. Default false."
+                        "No date stamp is added — write your own. With `author`, the "
+                        "appended text is prefixed 〔author〕 (once, if not already) and "
+                        "the entry's original author is kept. Default false."
                     ),
                 },
                 "category": {
@@ -4750,9 +4756,16 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
             # The header/env default is NOT applied here — whoever resolves or
             # appends to an entry is not its writer, and stamping old NULL rows
             # on touch would be exactly the backfill-by-guessing we rule out.
+            # append=true never touches the column: an explicit author there
+            # signs the appended text instead (〔tag〕 prefix, added once).
             explicit_author = _explicit_author(args)
-            if explicit_author:
+            if explicit_author and not append_mode:
                 fields["author"] = explicit_author
+            append_text = content
+            if append_mode and content and explicit_author:
+                sig = f"〔{explicit_author}〕"
+                if not append_text.startswith(sig):
+                    append_text = sig + append_text
             # Same invariant upsert_memory enforces: a pinned memory is max-important.
             final_pinned = (
                 bool(args["pinned"]) if _given("pinned") else existing_rec.pinned
@@ -4769,12 +4782,17 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                         "UPDATE memories SET content = "
                         "rtrim(content, char(32, 9, 10, 13)) || char(10) || ?, "
                         "updated_at = ? WHERE id = ?",
-                        (content, datetime.now(timezone.utc).isoformat(), memory_id),
+                        (append_text, datetime.now(timezone.utc).isoformat(), memory_id),
                     )
                     store.conn.commit()
                 rec = store.get_memory(memory_id) or existing_rec
             if append_mode and not content:
                 notes.append("append=true with empty content: nothing appended")
+            elif append_mode and explicit_author:
+                notes.append(
+                    f"append signed 〔{explicit_author}〕; author column kept "
+                    f"({existing_rec.author or 'none'})"
+                )
             # Only re-embed when the text actually changed; emotion is never
             # re-run on update (omitted valence/arousal = keep what's stored).
             do_embed = rec.content != existing_rec.content
