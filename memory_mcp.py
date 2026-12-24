@@ -555,6 +555,19 @@ def _call_ollama_native(prompt: str, *, num_ctx: int,
     return parsed["message"]["content"]
 
 
+def _embed_text(key: str, content: str) -> str:
+    """Text a memory row's vector is made from: the key on the first line, then
+    the content. Callers search by what the key says (a title such as
+    "[todo] return library books"), and a content that never repeats it used to
+    leave the row unfindable by the vector half of search. A content that
+    already starts with its key is embedded as it is. Rows embedded before this
+    change keep their content-only vector until their text is next saved."""
+    key = (key or "").strip()
+    if not key or content.startswith(key):
+        return content
+    return f"{key}\n{content}"
+
+
 def _call_ollama_embedding(text: str, *, timeout: Optional[float] = None) -> list:
     """Embed `text` with the local Ollama embedding model; [] on any failure.
 
@@ -948,6 +961,9 @@ def _author_tag(rec: Any) -> str:
 
 # ---- memory_relations (typed edges; see MemoryStore.add_relation) ----
 RELATION_TYPES = frozenset({"same_event", "supersedes"})
+# same_event members in these tiers are shown as themselves in search results
+# instead of being folded into their main (see _fold_search_results).
+SEARCH_UNFOLDED_TIERS = frozenset({"working", "watch", "core"})
 RELATION_MAX_HOPS = 5
 # Ids that ranked breath segments should hide: non-main same_event members
 # (any same_event src) and superseded records (any supersedes dst). Constant,
@@ -4458,7 +4474,9 @@ TOOLS = [
             "Returns full content, valence, arousal, pinned, and decay_score per hit. "
             "Hits are touched (activation_count +1) as a side effect. "
             "Linked rows are folded: a same_event group returns one item (the main) with "
-            "same_event_ids / same_event_count / matched_via; a superseded row is dropped "
+            "same_event_ids / same_event_count / matched_via, except members in the "
+            "working / watch / core tiers, which are shown as themselves with same_event_of; "
+            "a superseded row is dropped "
             "when its successor also matched (successor carries `supersedes`), or kept "
             "with `superseded_by` otherwise. "
             "Tune `limit` yourself to match the task: 3-5 for precise lookup, 8 (default) "
@@ -4826,24 +4844,25 @@ def _bg_memory_update(store: MemoryStore, mid: str, txt: str | None,
     """Background embed / emotion pass for one row (daemon thread target).
 
     txt=None → re-read the row's current content first (append path, so the
-    embedding always covers the latest full text). Ollama being down just
+    embedding always covers the latest full text). The vector is made from
+    _embed_text(key, content); the emotion pass reads the content alone. Ollama being down just
     yields an empty embedding / fallback emotion; nothing escapes the thread.
     """
     try:
+        with store._lock:
+            row = store.conn.execute(
+                "SELECT key, content FROM memories WHERE id=?", (mid,)
+            ).fetchone()
+        if row is None:
+            return
         if txt is None:
-            with store._lock:
-                row = store.conn.execute(
-                    "SELECT content FROM memories WHERE id=?", (mid,)
-                ).fetchone()
-            if row is None:
-                return
-            txt = str(row[0] or "")
-        emb = _call_ollama_embedding(txt) if run_embed else []
+            txt = str(row[1] or "")
+        emb = _call_ollama_embedding(_embed_text(str(row[0] or ""), txt)) if run_embed else []
         if emb:
             with store._lock:
                 store.conn.execute(
-                    "UPDATE memories SET embedding=? WHERE id=? AND content=?",
-                    (_pack_embedding(emb), mid, txt),
+                    "UPDATE memories SET embedding=? WHERE id=? AND key=? AND content=?",
+                    (_pack_embedding(emb), mid, row[0], txt),
                 )
                 store.conn.commit()
             store._mark_emb_dirty()
@@ -5028,6 +5047,8 @@ def _fold_search_results(store: MemoryStore, results: list) -> list[dict]:
        "hits": [matched MemoryRecords, rank order],
        "members": same_event members of the main (main excluded) — [] when the
                   main heads no group,
+       "same_event_of": the group's main when the shown record is a pinned or
+                        live (SEARCH_UNFOLDED_TIERS) member left unfolded, else "",
        "supersedes": ids of superseded rows that matched and were dropped in
                      favour of this item,
        "superseded_by": ids superseding this item when none of them is in the
@@ -5042,8 +5063,12 @@ def _fold_search_results(store: MemoryStore, results: list) -> list[dict]:
     order: list[str] = []
     for r in results:
         # Pinned rows are never folded (plan §Q2): a pinned member stays its
-        # own item instead of collapsing into its main.
-        main_id = r.id if r.pinned else store.resolve_main(r.id)
+        # own item instead of collapsing into its main. Neither is a live
+        # member (working / watch / core): a note still being kept, such as
+        # one writer's own entry hung under a shared main, and a search for it
+        # should show it, not the main.
+        main_id = (r.id if r.pinned or r.tier in SEARCH_UNFOLDED_TIERS
+                   else store.resolve_main(r.id))
         g = groups.get(main_id)
         if g is None:
             g = {"main_id": main_id, "hits": [], "score": float(r.final_score)}
@@ -5059,6 +5084,9 @@ def _fold_search_results(store: MemoryStore, results: list) -> list[dict]:
             rec = store.get_memory(main_id) or g["hits"][0]
         g["rec"] = rec
         g["members"] = store._same_event_members(rec.id) if rec.id == main_id else []
+        # A pinned or live member shown on its own still names its group.
+        root = store.resolve_main(rec.id)
+        g["same_event_of"] = root if root != rec.id else ""
         rel = store.relations_of(rec.id)
         g["_sup_by"] = [x for x in rel["superseded_by"] if x != rec.id]
         g["supersedes"] = []
@@ -5233,9 +5261,11 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                     f"append signed 〔{explicit_author}〕; author column kept "
                     f"({existing_rec.author or 'none'})"
                 )
-            # Only re-embed when the text actually changed; emotion is never
-            # re-run on update (omitted valence/arousal = keep what's stored).
-            do_embed = rec.content != existing_rec.content
+            # Only re-embed when the text (content or key) actually changed;
+            # emotion is never re-run on update (omitted valence/arousal = keep
+            # what's stored).
+            do_embed = (rec.content != existing_rec.content
+                        or rec.key != existing_rec.key)
             if do_embed:
                 store._mark_emb_dirty()
                 # txt=None → the bg thread re-reads the row, so back-to-back
@@ -5422,6 +5452,8 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
                 item["same_event_ids"] = list(g["members"])
                 item["same_event_count"] = len(g["members"])
                 item["matched_via"] = [h.id for h in g["hits"]]
+            if g["same_event_of"]:
+                item["same_event_of"] = g["same_event_of"]
             if g["supersedes"]:
                 item["supersedes"] = list(g["supersedes"])
             if g["superseded_by"]:

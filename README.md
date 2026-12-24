@@ -52,7 +52,7 @@ python memory_mcp.py --http --port 3456 --db ./memory.db
 | `extmcp_save_memory` | Save/update a memory; embedding + sentiment run in a background worker. **Updates (with `id`) are partial since 2026-07-30**: any field you omit keeps its stored value — `category` / `importance` / `valence` / `arousal` / `pinned` / `resolved` / `digested` / `session_id` / `activation_count` are no longer reset to defaults, and the embedding is only recomputed when the content actually changes. New: `append` (atomically appends `content` to the stored text on a new line, re-embeds the full thing; with `author` the appended text is signed `〔author〕…` and the entry's original author is kept), `session_id`, `next_due` (due date, see [Relations & due dates](#relations--due-dates)), `same_event_of` / `supersedes` (link this memory to another on save). Response now includes `content_preview`, `content_len` and `next_due`. `category` also accepts `nudge` / `feedback` / `knowledge` (not enforced server-side — any string is stored) |
 | `extmcp_quicksave` | Fastest way to jot a new memory: only `content` is required. Key = its first non-empty line, clipped to 50 chars. Same create path as `extmcp_save_memory` |
 | `extmcp_link_memory` | Add or remove a typed link between two existing memories (`rel`: `same_event` or `supersedes`; `remove=true` deletes the edge). See [Relations & due dates](#relations--due-dates) |
-| `extmcp_search_memory` | Hybrid keyword + vector search (hits bump `activation_count`); folds linked rows — a `same_event` group returns once (the main record, with `same_event_ids`/`same_event_count`), and a superseded row is dropped when its successor also matched, else kept with `superseded_by` |
+| `extmcp_search_memory` | Hybrid keyword + vector search (hits bump `activation_count`); folds linked rows — a `same_event` group returns once (the main record, with `same_event_ids`/`same_event_count`; members in the `working` / `watch` / `core` tiers are shown as themselves with `same_event_of`), and a superseded row is dropped when its successor also matched, else kept with `superseded_by` |
 | `extmcp_list_memories` | List by update time, newest first |
 | `extmcp_delete_memory` | Delete one entry |
 | `extmcp_summarize_recent` | Chinese summary of the last N memories (`limit` 1-30, default 10); activates what it cites |
@@ -92,7 +92,7 @@ Set links inline via `extmcp_save_memory`'s `same_event_of` / `supersedes` param
 
 Effects elsewhere:
 - **`extmcp_breath`**: the PINNED / CORE / WORKING / WATCH / TOP segments skip non-main `same_event` members and superseded rows (pinned rows are exempt from exclusion either way).
-- **`extmcp_search_memory`**: a `same_event` group collapses into one hit (the main record, carrying `same_event_ids` / `same_event_count` / `matched_via`); a superseded row is dropped when its successor also matched, otherwise kept with `superseded_by`.
+- **`extmcp_search_memory`**: a `same_event` group collapses into one hit (the main record, carrying `same_event_ids` / `same_event_count` / `matched_via`), except members in the `working` / `watch` / `core` tiers, which are still being kept (e.g. each loop's own note under a shared one) and are shown as themselves with `same_event_of`; a superseded row is dropped when its successor also matched, otherwise kept with `superseded_by`.
 - **`extmcp_dream`**: pairs already linked (including same-group siblings) are skipped, so it won't keep re-suggesting a merge you already made.
 
 **`next_due`** (on `extmcp_save_memory` / `extmcp_quicksave`) is an optional due date — `''` | `YYYY-MM-DD` | `YYYY-MM-DDTHH:MM`, Toronto local time, no timezone suffix; an invalid format is rejected and nothing is saved. It mainly matters for `tier='working'` rows: the WORKING breath segment sorts nearest-due first (falling back to update time when unset), and each line is tagged `[due MM-DD]` or `[overdue N 天]`. A row overdue by more than `NEXT_DUE_OVERDUE_GRACE_DAYS` (default 7) loses its due-sorted slot, falls back to plain update-time order, and gets flagged `疑似已完成未销账，请核对` (looks done but never closed out — please check). Each WORKING row's body is also truncated per path: `BREATH_WORKING_ROW_CHARS` (default 300) on the token-budgeted `extmcp_breath` tool call, `BREATH_WORKING_ROW_CHARS_FULL` (default 0 = no cap) on the unlimited `/breath-hook` and injector paths — pull the full text with `extmcp_get_memory`.
@@ -265,7 +265,7 @@ Key columns of the `memories` table:
 - Time: `created_at`, `updated_at`, `last_active`, `last_breath_at`, `next_due` (see [Relations & due dates](#relations--due-dates))
 - Emotion: `valence` (0-1), `arousal` (0-1)
 - Lifecycle: `pinned`, `resolved`, `digested`
-- Retrieval: `embedding` (BLOB, qwen3-embedding:4b 2560-dim float32)
+- Retrieval: `embedding` (BLOB, qwen3-embedding:4b 2560-dim float32) of the key on the first line and then the content (the content alone when it already starts with the key; rows saved before 2026-12-24 keep a content-only vector until their text is next saved)
 - Activation: `activation_count` (REAL, bumped on retrieval/breath)
 
 `category` is a free string; besides the original set it now also carries `nudge` / `feedback` / `knowledge` by convention (nothing server-side rejects other values).
@@ -334,7 +334,7 @@ python memory_mcp.py --http --port 3456 --db ./memory.db
 | `extmcp_save_memory` | 保存/更新记忆，自动后台生成 embedding + 情感分析。**2026-07-30 起带 `id` 的更新是部分更新**：没传的字段保留原值——`category` / `importance` / `valence` / `arousal` / `pinned` / `resolved` / `digested` / `session_id` / `activation_count` 不再被重置成默认值，embedding 只在正文真的变了时才重算。新增：`append`（原子追加 `content` 到正文末尾并重新 embedding；同时传 `author` 时追加段开头署名 `〔author〕`，条目原作者不变）、`session_id`、`next_due`（到期日，见下方「记忆关系与到期日」）、`same_event_of` / `supersedes`（保存时顺带建关系，出错写进 `note`，不影响保存本身）。返回值新增 `content_preview`、`content_len`、`next_due`。`category` 枚举也接受 `nudge` / `feedback` / `knowledge`（服务端不校验，任意字符串都会被存下） |
 | `extmcp_quicksave` | 最快的速记方式：只需要 `content`，key 取第一行非空文本（截到 50 字）。走和 `extmcp_save_memory` 一样的建档路径 |
 | `extmcp_link_memory` | 给两条已有记忆加/删一条类型化关系（`rel` 取 `same_event` 或 `supersedes`；`remove=true` 删边）。见下方「记忆关系与到期日」 |
-| `extmcp_search_memory` | 关键词 + 向量混合搜索（命中后激活 activation_count）；会折叠有关系的行——同一 `same_event` 组只返回一条主记录（带 `same_event_ids` / `same_event_count`），被取代的旧记录如果继任者也命中就被丢弃，否则保留并标 `superseded_by` |
+| `extmcp_search_memory` | 关键词 + 向量混合搜索（命中后激活 activation_count）；会折叠有关系的行——同一 `same_event` 组只返回一条主记录（带 `same_event_ids` / `same_event_count`；`working` / `watch` / `core` 层的成员照常单独露面，带 `same_event_of`），被取代的旧记录如果继任者也命中就被丢弃，否则保留并标 `superseded_by` |
 | `extmcp_list_memories` | 按更新时间倒序列出 |
 | `extmcp_delete_memory` | 删除一条 |
 | `extmcp_summarize_recent` | 生成最近 N 条记忆的中文摘要（`limit` 1-30，默认 10），同时激活引用记忆 |
@@ -374,7 +374,7 @@ python memory_mcp.py --http --port 3456 --db ./memory.db
 
 对其他环节的影响：
 - **`extmcp_breath`**：PINNED / CORE / WORKING / WATCH / TOP 各段都跳过同事件的非主条与已被取代的旧条（pinned 条目两边都不受此限制）。
-- **`extmcp_search_memory`**：同一 `same_event` 组只返回一条（主记录，附 `same_event_ids` / `same_event_count` / `matched_via`）；被取代的旧记录如果继任者也命中就丢弃，否则保留并标 `superseded_by`。
+- **`extmcp_search_memory`**：同一 `same_event` 组只返回一条（主记录，附 `same_event_ids` / `same_event_count` / `matched_via`），`working` / `watch` / `core` 层的成员除外：它们还在用（比如挂在共用主条下的各循环子条），照常单独露面，带 `same_event_of`；被取代的旧记录如果继任者也命中就丢弃，否则保留并标 `superseded_by`。
 - **`extmcp_dream`**：已经关联过的对（含同组兄弟）会跳过，不会反复提示合并已经处理过的记录。
 
 `next_due`（`extmcp_save_memory` / `extmcp_quicksave` 都能传）是可选到期日——`''` | `YYYY-MM-DD` | `YYYY-MM-DDTHH:MM`，多伦多本地时间，不带时区后缀；格式不对会直接拒绝，不落库。它主要影响 `tier='working'` 的行：WORKING 段按到期日由近到远排序（没设到期日的按更新时间排在后面），行尾标[due MM-DD]或[overdue N 天]。过期超过 `NEXT_DUE_OVERDUE_GRACE_DAYS`（默认 7 天）的行会掉出按到期排序的位置、回落到按更新时间排，并标注「疑似已完成未销账，请核对」。每条 WORKING 正文还会按路径截断：`BREATH_WORKING_ROW_CHARS`（默认 300，走带预算的 `extmcp_breath` 工具调用）或 `BREATH_WORKING_ROW_CHARS_FULL`（默认 0 = 不截断，走不设预算的 `/breath-hook` 与注入器路径）——要全文用 `extmcp_get_memory`。
@@ -547,7 +547,7 @@ Hook 脚本 `.claude/hooks/session_breath.py` 已随仓库提供。它会：
 - 时间：`created_at`, `updated_at`, `last_active`, `last_breath_at`, `next_due`（见上方「记忆关系与到期日」）
 - 情感：`valence` (0-1), `arousal` (0-1)
 - 生命周期：`pinned`, `resolved`, `digested`
-- 检索：`embedding` (BLOB, qwen3-embedding:4b 2560 维 float32)
+- 检索：`embedding` (BLOB, qwen3-embedding:4b 2560 维 float32)，由「首行 key、其后正文」生成（正文本来就以 key 开头时只用正文；2026-12-24 之前存的行保留只含正文的向量，下次改正文时更新）
 - 激活：`activation_count` (REAL, 被检索/呼吸时累加)
 
 `category` 是自由字符串；除了原来那套，现在按约定也会写 `nudge` / `feedback` / `knowledge`（服务端不做任何拦截）。

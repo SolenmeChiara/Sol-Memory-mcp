@@ -82,6 +82,16 @@ class EmbedDataError(Exception):
     the caller can skip the row without aborting the whole run."""
 
 
+def embed_text(key: str, content: str) -> str:
+    """Same rule as memory_mcp._embed_text: key on the first line, then the
+    content (as is when it already starts with the key)."""
+    key = (key or "").strip()
+    content = content or ""
+    if not key or content.startswith(key):
+        return content
+    return f"{key}\n{content}"
+
+
 def fetch_embedding(text: str) -> list[float]:
     """Call Ollama /api/embed.
 
@@ -164,7 +174,7 @@ def run_reindex(
     target_bytes = target_dim * 4 if (fix_dims and target_dim) else None
     where_clause, where_params = build_pending_where(fix_dims, target_bytes, include_digested)
     rows = conn.execute(
-        f"SELECT id, content FROM memories WHERE {where_clause} ORDER BY rowid",
+        f"SELECT id, key, content FROM memories WHERE {where_clause} ORDER BY rowid",
         where_params,
     ).fetchall()
     if limit > 0:
@@ -211,9 +221,9 @@ def run_reindex(
         nonlocal consecutive
         if stop_event is not None and stop_event.is_set():
             return ("skip", item[0])
-        mid, content = item
+        mid, key, content = item
         try:
-            emb = fetch_embedding(content)
+            emb = fetch_embedding(embed_text(key, content))
             with consecutive_lock:
                 consecutive = 0
             return ("ok", mid, pack_embedding(emb))
