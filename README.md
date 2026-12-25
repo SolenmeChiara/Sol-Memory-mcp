@@ -7,7 +7,7 @@ A lightweight SQLite-backed MCP memory server with hybrid retrieval (keyword + v
 ## Features
 
 - Save, search, list and delete memory entries
-- BM25 keyword search fused with qwen3-embedding:4b vector cosine similarity; queries containing Chinese, or punctuation the FTS index cannot parse (`GPT-5.1`, dates), are matched inside sentences by a text scan instead
+- BM25 keyword search fused with qwen3-embedding:4b vector cosine similarity; the keyword side scans the text itself, so a word is found inside a sentence (`GPT-5.1`, dates and Chinese included), and in an English query the function words ("what", "the", "at") count only when nothing else is left
 - Ebbinghaus decay formula weighted by emotional arousal
 - `same_event` / `supersedes` relations fold duplicate or outdated records out of breath, search and dream
 - Optional `next_due` date on working memories, surfaced and sorted in breath
@@ -92,7 +92,7 @@ Set links inline via `extmcp_save_memory`'s `same_event_of` / `supersedes` param
 
 Effects elsewhere:
 - **`extmcp_breath`**: the PINNED / CORE / WORKING / WATCH / TOP segments skip non-main `same_event` members and superseded rows (pinned rows are exempt from exclusion either way).
-- **`extmcp_search_memory`**: a `same_event` group collapses into one hit (the main record, carrying `same_event_ids` / `same_event_count` / `matched_via`), except members in the `working` / `watch` / `core` tiers, which are still being kept (e.g. each loop's own note under a shared one) and are shown as themselves with `same_event_of`; a superseded row is dropped when its successor also matched, otherwise kept with `superseded_by`.
+- **`extmcp_search_memory`**: a `same_event` group collapses into one hit (the main record, carrying `same_event_ids` / `same_event_count` / `matched_via`), except members in the `working` / `watch` / `core` tiers, which are still being kept (e.g. each loop's own note under a shared one) and are shown as themselves with `same_event_of`; a superseded row is dropped when its successor also matched, otherwise kept with `superseded_by`. Rows in those three tiers also get a small score bonus (`SEARCH_LIVE_BONUS`, default 0.02), so a live entry comes before its own older look-alikes.
 - **`extmcp_dream`**: pairs already linked (including same-group siblings) are skipped, so it won't keep re-suggesting a merge you already made.
 
 **`next_due`** (on `extmcp_save_memory` / `extmcp_quicksave`) is an optional due date — `''` | `YYYY-MM-DD` | `YYYY-MM-DDTHH:MM`, Toronto local time, no timezone suffix; an invalid format is rejected and nothing is saved. It mainly matters for `tier='working'` rows: the WORKING breath segment sorts nearest-due first (falling back to update time when unset), and each line is tagged `[due MM-DD]` or `[overdue N 天]`. A row overdue by more than `NEXT_DUE_OVERDUE_GRACE_DAYS` (default 7) loses its due-sorted slot, falls back to plain update-time order, and gets flagged `疑似已完成未销账，请核对` (looks done but never closed out — please check). Each WORKING row's body is also truncated per path: `BREATH_WORKING_ROW_CHARS` (default 300) on the token-budgeted `extmcp_breath` tool call, `BREATH_WORKING_ROW_CHARS_FULL` (default 0 = no cap) on the unlimited `/breath-hook` and injector paths — pull the full text with `extmcp_get_memory`.
@@ -291,7 +291,7 @@ The decay score formula lives in `_calc_decay_score()` in [memory_mcp.py](memory
 ## 功能
 
 - 保存、搜索、列出、删除记忆条目
-- BM25 关键词搜索 + qwen3-embedding:4b 向量余弦相似度融合排序；含中文、或含索引读不懂的符号（如 `GPT-5.1`、日期）的查询改为直接扫描正文，句子中间的词也能搜到
+- BM25 关键词搜索 + qwen3-embedding:4b 向量余弦相似度融合排序；关键词一侧直接扫描正文，句子中间的词也能搜到（中文、`GPT-5.1`、日期都算）；英文查询里的虚词（what、the、at）只在没有别的词时才计分
 - Ebbinghaus 衰减公式 + 情感唤醒度加权
 - `same_event` / `supersedes` 关系把重复或已过时的记录从 breath、search、dream 里折叠掉
 - 工作记忆可挂 `next_due` 到期日，breath 里按到期排序曝光
@@ -374,7 +374,7 @@ python memory_mcp.py --http --port 3456 --db ./memory.db
 
 对其他环节的影响：
 - **`extmcp_breath`**：PINNED / CORE / WORKING / WATCH / TOP 各段都跳过同事件的非主条与已被取代的旧条（pinned 条目两边都不受此限制）。
-- **`extmcp_search_memory`**：同一 `same_event` 组只返回一条（主记录，附 `same_event_ids` / `same_event_count` / `matched_via`），`working` / `watch` / `core` 层的成员除外：它们还在用（比如挂在共用主条下的各循环子条），照常单独露面，带 `same_event_of`；被取代的旧记录如果继任者也命中就丢弃，否则保留并标 `superseded_by`。
+- **`extmcp_search_memory`**：同一 `same_event` 组只返回一条（主记录，附 `same_event_ids` / `same_event_count` / `matched_via`），`working` / `watch` / `core` 层的成员除外：它们还在用（比如挂在共用主条下的各循环子条），照常单独露面，带 `same_event_of`；被取代的旧记录如果继任者也命中就丢弃，否则保留并标 `superseded_by`。这三层的记录在排序时还会加一点分（`SEARCH_LIVE_BONUS`，默认 0.02），让还在用的那条排在它自己的旧版前面。
 - **`extmcp_dream`**：已经关联过的对（含同组兄弟）会跳过，不会反复提示合并已经处理过的记录。
 
 `next_due`（`extmcp_save_memory` / `extmcp_quicksave` 都能传）是可选到期日——`''` | `YYYY-MM-DD` | `YYYY-MM-DDTHH:MM`，多伦多本地时间，不带时区后缀；格式不对会直接拒绝，不落库。它主要影响 `tier='working'` 的行：WORKING 段按到期日由近到远排序（没设到期日的按更新时间排在后面），行尾标[due MM-DD]或[overdue N 天]。过期超过 `NEXT_DUE_OVERDUE_GRACE_DAYS`（默认 7 天）的行会掉出按到期排序的位置、回落到按更新时间排，并标注「疑似已完成未销账，请核对」。每条 WORKING 正文还会按路径截断：`BREATH_WORKING_ROW_CHARS`（默认 300，走带预算的 `extmcp_breath` 工具调用）或 `BREATH_WORKING_ROW_CHARS_FULL`（默认 0 = 不截断，走不设预算的 `/breath-hook` 与注入器路径）——要全文用 `extmcp_get_memory`。

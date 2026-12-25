@@ -178,12 +178,14 @@ SEARCH_ABS_FLOOR: float = float(os.environ.get("SEARCH_ABS_FLOOR", "0.15")) # ab
 MMR_LAMBDA: float = float(os.environ.get("MMR_LAMBDA", "0.7"))              # MMR weight on relevance vs diversity
 MMR_POOL_MULT: int = int(os.environ.get("MMR_POOL_MULT", "4"))              # pool = max(limit * MMR_POOL_MULT, 20)
 MMR_MIN_CANDIDATES: int = int(os.environ.get("MMR_MIN_CANDIDATES", "5"))    # below this MMR is skipped
+SEARCH_LIVE_BONUS: float = float(os.environ.get("SEARCH_LIVE_BONUS", "0.02"))  # extmcp_search_memory: added to rows in tier working/watch/core
 
-# ---- Keyword matching for queries that contain Chinese/Japanese/Korean ----
+# ---- Keyword matching ----
 # FTS5's unicode61 tokenizer makes one token out of an unbroken CJK run, so MATCH
-# finds a word only where it stands alone. Such queries are scored by
-# MemoryStore._keyword_scan instead (plain text scan + BM25); all other queries
-# keep the FTS path.
+# finds a word only where it stands alone; and its bm25, divided by the best hit,
+# gave an English row the full keyword bonus for sharing "what" or "night" with
+# an English query. Every query with a usable word is therefore scored by
+# MemoryStore._keyword_scan (plain text scan + BM25); FTS is left for the rest.
 KW_KEY_BOOST: int = int(os.environ.get("KW_KEY_BOOST", "2"))     # a hit in the key counts this many times
 KW_COMMON_SHARE: float = float(os.environ.get("KW_COMMON_SHARE", "0.1"))  # a word in more rows than this (and in over 500) adds nothing next to a rarer one
 KW_MAX_TERMS: int = int(os.environ.get("KW_MAX_TERMS", "32"))    # bounds the scan time of very long queries
@@ -191,6 +193,23 @@ _CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
 _CJK_RE = re.compile(f"[{_CJK}]")
 _KW_RUN_RE = re.compile(f"[{_CJK}]+|[^\\s{_CJK}]+")
 _KW_SPLIT_RE = re.compile(r"[\s,，、。；：？！「」『』（）《》【】]+")
+# English function words. The store is mostly Chinese, so to BM25 these look rare
+# and meaningful. Used only for queries without CJK, and not when typed in
+# capitals ("AS", "US", "IT" stay words).
+_KW_STOPWORDS = frozenset(
+    "a an the and or but nor so if then than that this these those there here "
+    "is am are was were be been being do does did done have has had having "
+    "i me my we us our you your he him his she her it its they them their "
+    "what when where which who whom whose why how "
+    "of in on at to for from by with about into onto over under up down out off "
+    "as not no can could will would should might must "
+    "any some all each every just also very too again ever still yet".split()
+)
+# Contractions whose part before the apostrophe is not itself in the list.
+_KW_NT_FORMS = frozenset(
+    "don't doesn't didn't can't couldn't won't wouldn't shouldn't mustn't "
+    "isn't aren't wasn't weren't hasn't haven't hadn't ain't".split()
+)
 _KW_PUNCT = string.punctuation + "\u3000「」『』《》〈〉【】〔〕（）、。，；：？！…—·～“”‘’"
 
 # ---- Public (tunnel) access ----
@@ -2192,8 +2211,8 @@ class _TxLock:
 def _keyword_terms(query: str, any_script: bool = False) -> list[str]:
     """Lower-cased words of a query, split at spaces, punctuation and every
     Chinese/Latin border. [] when the query holds no CJK character at all (unless
-    any_script): the caller then uses the FTS index. Single Latin letters and
-    digits are dropped; _mixed_words keeps them where they touch Chinese."""
+    any_script, as search() passes). Single Latin letters and digits are
+    dropped; _mixed_words keeps them where they touch Chinese."""
     if not any_script and not _CJK_RE.search(query):
         return []
     out: dict[str, None] = {}
@@ -2203,6 +2222,24 @@ def _keyword_terms(query: str, any_script: bool = False) -> list[str]:
             if term and (len(term) > 1 or _CJK_RE.match(term)):
                 out[term] = None
     return list(out)[:KW_MAX_TERMS]
+
+
+def _stopwords_in(query: str) -> frozenset[str]:
+    """The terms of a query without CJK that are function words: a _KW_STOPWORDS
+    word, or a contraction of one ("what's", "it’s", "i'm", "don't"). Words
+    typed in capitals ("AS", "US") and names with 's ("f5's") stay words."""
+    if _CJK_RE.search(query):
+        return frozenset()
+    out: set[str] = set()
+    for chunk in _KW_SPLIT_RE.split(query):
+        for run in _KW_RUN_RE.findall(chunk):
+            term = run.strip(_KW_PUNCT)
+            if not term or term.isupper():
+                continue
+            plain = term.lower().replace("\u2019", "'")
+            if plain.partition("'")[0] in _KW_STOPWORDS or plain in _KW_NT_FORMS:
+                out.add(term.lower())   # as _keyword_terms spells it
+    return frozenset(out)
 
 
 def _mixed_words(query: str) -> list[str]:
@@ -3141,6 +3178,7 @@ class MemoryStore:
     def _keyword_scan(
         self, terms: list[str], memory_kind: str, authors: list[str] | None,
         with_vectors: bool = True, mixed: list[str] | None = None,
+        stop: frozenset[str] = frozenset(),
     ) -> dict[str, float]:
         """{memory_id: keyword score 0..1} for every row holding any of `terms`.
 
@@ -3152,7 +3190,8 @@ class MemoryStore:
         so a row that matches only a small part of the query stays low.
 
         `mixed` (see _mixed_words) are extra whole words; one that no row holds
-        is ignored, so it never lowers the other scores.
+        is ignored, so it never lowers the other scores. Words in `stop` (see
+        _stopwords_in) count as common words whatever their share.
 
         with_vectors=False (nothing else to rank by): common words count too and
         the best row always scores 1, so the search still answers.
@@ -3181,7 +3220,8 @@ class MemoryStore:
             tf = _term_counts(term, texts)
             df = int(np.count_nonzero(tf))
             idf = math.log(1.0 + (n - df + 0.5) / (df + 0.5))
-            return idf, df > common_df, (tf * (k1 + 1.0) / (tf + norm) if df else None)
+            common = df > common_df or term in stop
+            return idf, common, (tf * (k1 + 1.0) / (tf + norm) if df else None)
 
         weighed = [(t, *_weigh(t)) for t in terms[:budget]]
         for word in mixed or []:
@@ -3233,18 +3273,22 @@ class MemoryStore:
         limit: int = 8,
         memory_kind: str = "long_term",
         authors: list[str] | None = None,
+        live_bonus: float = 0.0,
     ) -> List[MemoryRecord]:
         """Hybrid BM25 + vector cosine search with relative-threshold + MMR.
 
         `authors` (optional) restricts every candidate source to rows whose
         author is in the list; None = no filter (the default everywhere).
+        `live_bonus` is added to the score of rows in tier working/watch/core,
+        so a live entry beats its own older look-alikes (extmcp_search_memory
+        passes SEARCH_LIVE_BONUS; other callers keep 0).
 
         Pipeline:
-          1. FTS5 BM25 keyword hits (+ LIKE fallback); queries containing
-             Chinese/Japanese/Korean, or that FTS5 cannot parse ("GPT-5.1",
-             "2026-12-23"), use _keyword_scan after step 2 instead
+          1. Queries with a usable word use _keyword_scan after step 2; the
+             rest (a lone letter or digit) use FTS5 BM25 (+ LIKE fallback)
           2. numpy matmul top-k vector hits via _vector_search
           3. Merge, compute relevance_score = vec_w * vec + kw_w * kw
+             (+ live_bonus for live tiers)
           4. Apply relative threshold: keep rel >= max(ABS_FLOOR, top_rel * α)
           5. MMR rerank (diversity) on pool of max(limit*MMR_POOL_MULT, 20)
           6. Return top `limit`
@@ -3262,7 +3306,7 @@ class MemoryStore:
         # ---- 1. Keyword (BM25) ----
         t0 = _time_mod.monotonic()
         keyword_hits: list[MemoryRecord] = []
-        terms = _keyword_terms(query)   # empty = no CJK: FTS; otherwise see step 2b
+        terms = _keyword_terms(query, any_script=True)   # empty: FTS; otherwise see step 2b
         if not terms:
             try:
                 with self._lock:
@@ -3339,12 +3383,13 @@ class MemoryStore:
                 vector_hits.sort(key=lambda x: x.vector_score, reverse=True)
         timing["vec_ms"] = (_time_mod.monotonic() - t0) * 1000
 
-        # ---- 2b. Keyword scan for queries with Chinese or FTS syntax errors ----
+        # ---- 2b. Keyword scan (every query with a usable word) ----
         if terms:
             t0 = _time_mod.monotonic()
             kw_scores = self._keyword_scan(terms, memory_kind, authors,
                                            with_vectors=bool(vector_hits),
-                                           mixed=_mixed_words(query))
+                                           mixed=_mixed_words(query),
+                                           stop=_stopwords_in(query))
             for rec in vector_hits:
                 rec.keyword_score = kw_scores.get(rec.id, 0.0)
             best = sorted(kw_scores, key=lambda m: kw_scores[m], reverse=True)[:fallback_limit]
@@ -3375,6 +3420,8 @@ class MemoryStore:
         items = list(merged.values())
         for rec in items:
             rec.final_score = self.vector_weight * rec.vector_score + self.keyword_weight * rec.keyword_score
+            if live_bonus and rec.tier in SEARCH_UNFOLDED_TIERS:
+                rec.final_score += live_bonus
         items.sort(key=lambda x: x.final_score, reverse=True)
         timing["merge_ms"] = (_time_mod.monotonic() - t0) * 1000
 
@@ -5419,7 +5466,8 @@ def handle_tool(store: MemoryStore, name: str, args: Dict[str, Any]) -> Any:
         # superseded rows drop out) can still return `limit` items.
         fetch_n = min(80, limit * 2)
         results = store.search(query, query_embedding=query_embedding,
-                               limit=fetch_n, authors=author_filter)
+                               limit=fetch_n, authors=author_filter,
+                               live_bonus=SEARCH_LIVE_BONUS)
         folded = _fold_search_results(store, results)[:limit]
 
         # Touch only rows that actually matched and are represented in the
